@@ -63,16 +63,27 @@ fn launch_limits() {
 fn check_effect(permit: Permit, original: SessionRequest, candidate: SessionRequest, same: bool) {
     let cancelled: bool = kani::any();
     let mut calls = 0u8;
-    let signed = permit.with_request(candidate, cancelled, |request| {
+    let observer = kani::any::<Option<[u8; 16]>>().map(JobRef);
+    let signed = permit.with_request(observer, candidate, cancelled, |request| {
         calls += 1;
         request
     });
-    let expected = same && !cancelled;
+    let expected = same && !cancelled && observer.is_none();
+    kani::cover!(
+        same && !cancelled && observer.is_some() && calls == 0,
+        "observer signer rejected"
+    );
     assert_eq!(calls, u8::from(expected));
     assert!(signed == expected.then_some(original));
     kani::cover!(calls == 1, "exact retry");
-    kani::cover!(same && cancelled && calls == 0, "cancelled retry");
-    kani::cover!(!same && !cancelled && calls == 0, "changed request");
+    kani::cover!(
+        same && cancelled && observer.is_none() && calls == 0,
+        "cancelled retry"
+    );
+    kani::cover!(
+        !same && !cancelled && observer.is_none() && calls == 0,
+        "changed request"
+    );
 }
 
 #[kani::proof]
@@ -171,6 +182,7 @@ fn disclosure() {
         5 => Reply::Window(actual.0),
         6 => Reply::Upload(actual, kani::any(), kani::any()),
         7 => Reply::DeadlineRefused,
+        8 => Reply::ObserveGap(actual, kani::any()),
         _ => Reply::Conflict,
     };
     let cancelled: bool = kani::any();
@@ -228,6 +240,77 @@ fn disclosure() {
         _ => {
             assert!(answer.is_none());
         }
+    }
+}
+
+// A resubscription permits different cursors on the same job. Check
+// cancellation at both signatures and gap disclosure, independently.
+#[kani::proof]
+#[kani::unwind(34)]
+fn observer_limits() {
+    let [list, reader, inspect, separate, resume] = kani::any();
+    let wanted = JobRef(kani::any());
+    let other = JobRef(kani::any());
+    let launch = Launch::symbolic_observer([list, reader, inspect, separate, resume], wanted);
+    let offsets: [Option<u64>; 2] = kani::any();
+    let allowed = !list && !reader && !inspect && !resume;
+    let permit = launch.observe(wanted, offsets);
+    assert_eq!(permit.is_some(), allowed);
+    assert_eq!(
+        launch.observe(other, offsets).is_some(),
+        allowed && other == wanted
+    );
+    assert!(!launch.permits_terminal());
+    assert!(!launch.permits_input(true, true, false));
+    assert!(
+        launch
+            .query(false, Jobs(Request::Inspect(wanted)))
+            .is_none()
+    );
+    assert!(launch.query(true, Jobs(Request::Status(wanted))).is_none());
+    kani::cover!(allowed && separate, "paired");
+    kani::cover!(!allowed, "conflicting intent");
+    if let Some(permit) = permit {
+        let cancelled: bool = kani::any();
+        let second = kani::any();
+        let candidate = Jobs(Request::Observe(other, second));
+        let observer = kani::any::<Option<[u8; 16]>>().map(JobRef);
+        let exact = !cancelled && wanted == other && offsets == second;
+        let mut calls = 0;
+        let signed = permit.with_request(observer, candidate, cancelled, |r| {
+            calls += 1;
+            r
+        });
+        assert_eq!(calls, u8::from(exact && observer == Some(wanted)));
+        kani::cover!(exact && observer.is_none(), "ordinary signer rejected");
+        kani::cover!(
+            exact && observer.is_some() && observer != Some(wanted),
+            "wrong observer rejected"
+        );
+        assert_eq!(signed.is_some(), exact && observer == Some(wanted));
+        assert!(
+            permit
+                .with_request(
+                    Some(wanted),
+                    Jobs(Request::Recover(wanted, offsets)),
+                    false,
+                    |_| ()
+                )
+                .is_none()
+        );
+        let first = kani::any();
+        let answer = permit.answer(Reply::ObserveGap(other, first), cancelled);
+        assert_eq!(
+            matches!(answer, Some(Answer::Gap(x)) if x == first),
+            !cancelled && wanted == other
+        );
+        kani::cover!(signed.is_some(), "unchanged retry");
+        kani::cover!(cancelled && wanted == other, "cancelled disclosure");
+        kani::cover!(!cancelled && wanted != other, "wrong job");
+        kani::cover!(
+            !cancelled && observer == Some(wanted) && wanted == other && offsets != second,
+            "changed cursor"
+        );
     }
 }
 

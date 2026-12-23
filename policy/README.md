@@ -14,6 +14,14 @@ Jobs tab, across new tab requests and when the user edits the job field.
 The restriction applies to the entire launch. Each individual query is
 bound to one job. An owner may also request a summary for one query.
 
+An `--observe` launch binds a dedicated reader to one exact job. Its
+only signed verb is Observe. An explicit gap continuation may advance
+stdout and stderr separately. Each new signature checks the fixed job and
+both proposed cursors against the frozen permit. A paired launch selects
+a separate observer identity. Only the independent terminal
+retains its own login authority. The server still decides whether to
+admit the observer, what history it can receive, and when to revoke it.
+
 [The authority module](../src/authority.rs) issues a private `Permit` before
 a worker starts. A permit holds the exact typed request. A retry borrows
 the same permit. The signer checks the candidate against it and signs the
@@ -23,8 +31,8 @@ of the returned job on the same link. A job reference alone grants nothing.
 
 | Policy | Decision in the application |
 | --- | --- |
-| [request.shk](request.shk) | Allow the selected create or resume, owner lookup or inspection, or reader status. Deny network logins from `--list`. |
-| [sign.shk](sign.shk) | Invoke the signing callback only for an unchanged request when cancellation has not been observed. |
+| [request.shk](request.shk) | Allow the selected create or resume, owner lookup or inspection, reader status, or observer access to the exact selected job. Deny network logins from `--list`. |
+| [sign.shk](sign.shk) | Require an unchanged request, no cancellation and a matching signer. An observer signer is scoped to Observe for one job. Other signers cannot sign Observe. |
 | [reply.shk](reply.shk) | Release the correct reply class for the signed verb and job, or authorize the single lookup follow-up. Reject cancelled replies. |
 | [focus.shk](focus.shk) | Give focus to the selected terminal only while the native window is active. Jobs selects no terminal. |
 | [ticket.shk](ticket.shk) | Accept clipboard text only for the current focus interval and the exact reserved read. |
@@ -60,15 +68,15 @@ dependency only. CI checks the normal dependency graph.
    still fail here. A counter at the signing callback checks that rejection
    causes zero calls. The reply proof checks the actual returned variant
    and any follow-up permit.
-4. [The runner](../examples/policy.rs) requires all 16 named harnesses to
-   succeed and all 56 cover properties to be reachable, with counts checked
+4. [The runner](../examples/policy.rs) requires all 18 named harnesses to
+   succeed and all 69 cover properties to be reachable, with counts checked
    per harness. [Clippy](../clippy.toml) restricts raw identity loading,
    signing and login construction to the reviewed entry points. Rust tests
    exercise the parser, tabs, unsupported operations, clipboard queues,
-   address normalization and live owner and reader credentials.
+   address normalization, and live owner, reader, and observer credentials.
 
 The application proofs vary launch facts even in combinations that the CLI
-rejects. They cover the five supported verbs, arbitrary numeric selectors
+rejects. They cover the six supported verbs, arbitrary numeric selectors
 including absence, both halves of an operation ID, job IDs and every Jobs
 reply class. The payloads for owner detail and reader summary are
 representative. Named selectors and unsupported wire operations have
@@ -76,6 +84,15 @@ concrete regression tests. Signing checks stop at the callback. Both signing
 and disclosure exercise a status handle derived from an unrestricted
 launch as well as one restricted at startup. A reader with owner credentials
 must still reject an owner request, owner detail or a lookup follow-up.
+
+`observer_limits` varies the signer's observer job independently of the
+permit and of the request presented for signing. Rust supplies Shikaku
+with the results of the signer and request comparisons. The
+[observer binding](../docs/authority.md#one-output-observer) checks the
+actual endpoint and public credentials in Rust. The VM never sees key
+material. `gap_is_monotone` checks the two cursor calculations for
+arbitrary requested offsets, starting positions and gaps. The UI still
+owns the decision to ask for consent and the transport checks the binding.
 
 `selected_pane_only` checks arbitrary pane indices and selection, including
 no selection. It checks exclusivity and composes the result with the
@@ -89,7 +106,9 @@ updates. It does not establish the correctness of OS focus delivery.
 
 The Rune regression switches from Jobs to Terminal during a blur. The
 loopback tests check the bytes echoed by a PTY after a stale completion
-and exercise a derived status handle with both certificate types.
+and exercise a derived status handle with both certificate types. A paired
+loopback observer follows stdout and stderr, stops locally, and leaves
+the owner's collection offsets at zero while the shell keeps running.
 
 These checks assume the host supplies the right facts. They do not prove
 CLI parsing, Rune event delivery, thread scheduling, address aliasing,

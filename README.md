@@ -5,12 +5,54 @@ built with [Rune](https://github.com/anomalyco/rune). Choose a Tailscale peer
 or connect directly to a host. Start a shell, detach, and pick it up again
 later from the same device.
 
+See [DESIGN.md](DESIGN.md) for the workspace, rendering, and authority model.
+
+## Working with two panes
+
+Use **Actions** or Cmd-K (Ctrl-Shift-K on Linux) to find a tab by
+destination or choose a layout. Type part of a name, move with Up and
+Down, and press Enter. Esc closes the menu. The query only filters local
+choices. It cannot run a command or dial a typed address.
+
+From a terminal, split with another open terminal, Activity, or a fresh
+picker. A launch can also include Output or [Network](#network-services).
+Drag the divider to resize both panes or double-click it to center the split. Click a pane
+to focus it. **Expand** shows just that pane and leaves its neighbor
+connected. Switching to a third tab hides the pair until you select either
+member again. The window remembers one pair at a time.
+
+| Action | macOS | Linux |
+| --- | --- | --- |
+| Actions and tabs | Cmd-K | Ctrl-Shift-K |
+| Split right with a new picker | Cmd-D | Ctrl-Shift-D |
+| Split below with a new picker | Cmd-Shift-D | Actions, Split below |
+| Focus the other pane | Cmd-] | Ctrl-Shift-] |
+| Needs attention | Cmd-Shift-A | Actions, Needs attention |
+| Output when available | Cmd-Shift-O | Ctrl-Shift-O |
+| Find on visible screen | Cmd-F | Ctrl-Shift-F |
+| Copy selection | Cmd-C | Ctrl-Shift-C |
+| Zoom terminal text | Cmd and + or - | Ctrl-Shift and + or - |
+
+**Reset zoom** in Actions restores 15 pt. Drag across cells to select
+text, double-click a token, or triple-click a row. Find and selection
+pin one visible screen while the live session continues. Find folds ASCII
+case and follows soft wraps. Enter and Shift-Enter move between matches.
+**Copy** copies plain text and returns to live output. Esc and **Done**
+return without copying. Losing window focus clears the frozen screen.
+Neither tool searches past repaints or sends keystrokes to the shell.
+
 ## Activity
 
 Press **Cmd-0** on macOS or **Ctrl-0** on Linux to see which shells need
 you. Choose **Needs attention** to narrow the list to questions, permission
 requests, errors, and other interruptions. Select a live row to return to
-that terminal or the Jobs inspector.
+that terminal, the Jobs inspector, or the Output pane.
+
+An amber marker identifies a tab with a pending interruption. In **Needs
+attention**, choose **Jump** or press Enter to focus the source. **Dismiss**
+or Delete clears that occurrence locally. It sends no answer. A question
+that clears and reappears can light the tab again even if the window drew
+no frame in between.
 
 ![Shellport Activity demo. RustCrypto CI is running Clippy at step 4 of 13, WaveGraph firmware failed at Link at step 7 of 9, and the Debian image succeeded at step 12 of 12. Two terminals need input.](docs/activity.png)
 
@@ -66,7 +108,7 @@ through Cmd-9 (Ctrl on Linux). Closing one leaves the other shortcuts
 alone. Select an idle extra tab and click its close button to remove it.
 For a connected shell, detach with Ctrl-] and wait for the receipt first.
 
-All tabs share the window's pairing. A new tab keeps explicit settings
+Terminal tabs share the window's pairing. A new tab keeps explicit settings
 such as `-l` and `-i`, and starts without a host, `-S`, or `-r`. Choose a
 different listener for each connection. A second handshake to the same
 listener could interrupt the first. Shellport reserves each resolved IP
@@ -85,8 +127,13 @@ reject its inherited dependency settings. The interactive window needs a
 desktop session. The loopback demo also needs OpenSSH's `ssh-keygen` and
 a non-root account.
 
-**From the source tarball**, start in `shellport/`. The pinned ShellGuard
-source is already in `deps/shellguard/`. Skip the checkout commands.
+**After applying a patch**, update your existing clean ShellGuard checkout
+to the recorded revision before running Cargo.
+
+```sh
+git -C deps/shellguard fetch origin main
+git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
+```
 
 **From a fresh Git clone**, fetch the ShellGuard revision recorded in
 [deps/shellguard.rev](deps/shellguard.rev) once before building.
@@ -96,10 +143,9 @@ git clone --no-checkout https://github.com/iqlusioninc/shellguard.git deps/shell
 git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
 ```
 
-ShellGuard uses a SHA-256 Git repository. While `shellguard-client` is
-unpublished, Shellport uses path dependencies to avoid relying on Cargo's
-Git backend for this checkout. Git tracks the revision file and ignores
-the checkout in `deps/shellguard/`.
+ShellGuard uses a SHA-256 Git repository. Shellport uses path dependencies
+to avoid relying on Cargo's Git backend for this checkout. Git tracks
+the revision file and ignores the checkout in `deps/shellguard/`.
 
 ```sh
 cargo build --locked
@@ -134,7 +180,20 @@ Add `--question` to the launcher command to have the scrolling program
 report a question. After Jobs receives its snapshot, open Activity with
 Cmd-0 or Ctrl-0 to see both rows. Select **Question** to return to the shell.
 
-Omit `--jobs` for just the scrolling workload. Omit `--launch` to run
+To try the split view, add `--watch` to the command above.
+
+```sh
+target/debug/shellport-demo --sgd deps/shellguard/target/debug/sgd \
+    --sg deps/shellguard/target/debug/sg --jobs --watch --launch --rate 10 --burst 1
+```
+
+The left pane scrolls the terminal. The right pane shows the sample's
+stdout. Give it focus, then press Right to see stderr checkpoints every
+ten blocks. Choose **Stop watching** and check that the terminal keeps
+scrolling. The fixture also prints standalone observer arguments for a
+separate run. Use one client at a time per listener.
+
+Omit both `--jobs` and `--watch` for just the scrolling workload. Omit `--launch` to run
 the printed Cargo command in another terminal. The optional `Reader` line
 gives arguments for `target/debug/shellport` with a separate status key.
 Set `SHELLPORT_SGD` and `SHELLPORT_SG` to override the default program
@@ -245,7 +304,118 @@ To open a shell with a job ready for inspection, supply both routes.
 target/debug/shellport -l tony --inspect "$job" --jobs-endpoint build.example:51822 build.example:51821
 ```
 
-### Paste
+### Watch command output
+
+Use a dedicated observer key and its certificate for one known job on
+a listener configured with `--output-observer`. The first command opens
+a read-only window. The second opens an independent terminal beside it.
+
+```sh
+target/debug/shellport -i ~/.ssh/observer --observe "$job" tony@build.example:51822
+target/debug/shellport -i ~/.ssh/owner --observer-identity ~/.ssh/observer \
+    --observe "$job" --jobs-endpoint tony@build.example:51822 tony@build.example:51821
+```
+
+In a standalone window, choose one key with `-i` or `--observer-identity`.
+Use either `--certificate` or `--observer-certificate` to override its
+`-cert.pub` path. In a pair, `-i` and `--certificate` belong to the
+terminal. Supply a different key with `--observer-identity` and use
+`--observer-certificate` for its optional certificate override.
+
+The service chooses the permitted history and lifetime.
+Output keeps the last 16 KiB of each stream in memory. **Byte** gives the
+next wire offset. **Tail only** means the displayed text starts after
+byte zero. Left and Right choose stdout and stderr. Scroll up to read or
+press End to return to the tail. Old bytes can still roll out while you read.
+
+A server retention gap stops the attachment. Review the two offered byte
+offsets before choosing **Skip gap and resume**. This clears the old view
+and makes a fresh signed request for the same job. If the listener address,
+paired server key, account or observer key changed, start a new observation.
+**Stop watching**
+clears the local view and leaves the command running. End of output says
+nothing about the exit code. Only an owner inspection can show it.
+An observer never advances the owner's collection offsets.
+
+## Network services
+
+With the experimental `network` feature, review a single TCP forward or
+file transfer. Use a separate device pair and a dedicated `sgd network`
+listener. A terminal can keep scrolling next to the service. Omitting
+the terminal destination opens a service-only window.
+
+The [powerbox](DESIGN.md#the-powerbox) stays inside **Network**. Choosing
+a lease changes only the review. For limits over 30 seconds, choose **30 s**
+to shorten the local lease or keep the configured limit. **Decline** drops
+this offer. The action button spends it once. Depending on the operation,
+it reads **Listen here**, **Listen on peer**, **Send file**, or **Save file**.
+A forward can carry multiple connections during its lease. You can stop
+it from the same pane.
+
+![Network offers one loopback forward. The operator has selected 30 of the 90 seconds offered.](docs/network.png)
+
+### Try a download
+
+After updating the pinned dependency, build the GUI, its sibling worker,
+the demo, and a network-enabled server. Run these as an ordinary user.
+
+```sh
+cargo build --locked --features network
+cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sgd --features network
+target/debug/shellport-demo --network --launch --rate 10 --burst 1 \
+    --sgd deps/shellguard/target/debug/sgd
+```
+
+Select **Network** and review the file, byte count, and endpoint. Click
+**Save file**. When the panel says **Published**, inspect the file at the
+printed path. Closing the demo removes the sample, credentials, and
+download. The demo uses an independent pair and a download-only certificate.
+
+Keep `shellport-network` beside `shellport` in a trusted installation.
+Building just the GUI with `cargo run` does not build the worker. Both
+must come from the same build, including the `ml-kem` feature if used.
+
+### Select an operation
+
+Both operators must agree on the account, service label, and operation.
+See the ShellGuard network guide in `deps/shellguard/docs/NETWORK.md` in the
+pinned checkout for enrollment, certificate extensions, and server commands.
+For example, with a private service pairing in `$HOME/.config/preview`,
+review an ephemeral local listener for the peer's loopback port 3000.
+
+```sh
+target/debug/shellport --network alice@127.0.0.1:51822 \
+    --network-dir "$HOME/.config/preview" --network-identity "$HOME/.ssh/preview" \
+    --name preview --lease-seconds 90 -L 127.0.0.1:0:127.0.0.1:3000
+```
+
+To open a split, include the ordinary shell destination and credentials
+in the same invocation, for example `-i ~/.ssh/login alice@build:51821`.
+The service endpoint must be a numeric IP and UDP port. The UI requires an
+explicit service key. Its certificate defaults to the key path followed by
+`-cert.pub`. Use `--network-certificate` to override that path. A shared
+`--ml-kem` selects the hybrid handshake for both links. Choose one operation.
+
+| Option | Service |
+| --- | --- |
+| `-L 127.0.0.1:0:127.0.0.1:3000` | Listen here and reach port 3000 on the peer. The panel shows the assigned port. |
+| `-R 127.0.0.1:0:127.0.0.1:3000` | Listen on the peer and expose port 3000 here. Read the assigned port on the server. |
+| `--upload files/report --bytes 4096` | Send a regular local file of exactly 4096 bytes. |
+| `--download files/report --bytes 4096` | Publish a new local file of exactly 4096 bytes. |
+
+Both TCP endpoints use IPv4 loopback. Other processes on the listening
+host may connect. Protect the backend with application authentication.
+Choose a private, owned file directory separate from credentials. Keep
+the source stable and use paths without symlinks or parent traversal.
+The remote endpoint chooses its own path. No file is opened automatically.
+
+The lease includes setup and may end early. **In progress** does not
+promise a connection. **Stop** closes the local worker's control pipe.
+An interrupted transfer may already have published its file. Check the
+destination before starting another transfer. A new attempt requires
+a fresh launch. Neither Activity nor switching tabs starts an operation.
+
+## Paste
 
 Use Cmd-V on macOS or Ctrl-Shift-V or Shift-Insert on Linux. Ctrl-V on
 Linux goes to the shell. A pending clipboard read belongs to the current
@@ -281,6 +451,11 @@ image and a bounded, ordered input queue. A hidden tab retains only the
 newest image while the worker continues protocol processing. Switching
 tabs cancels pending paste. Rune reuses the tab bar across PTY repaints.
 
+Each worker runs the matching ShellGuard Tokio driver on its own thread.
+It waits for input, network readiness, cancellation, or a deadline. Terminal,
+Jobs, and Output share the UDP driver. Only the `network` feature adds
+private TCP, `cap-async` file handling, and the separate service worker.
+
 The worker pairs each image with the last acknowledged PTY size. A resize
 can leave the serialized image unchanged. In that case the acknowledgment
 itself triggers a redraw at the new size. V0.1 does not tag images with
@@ -290,8 +465,9 @@ previous layout. Layouts with no visible cells leave the PTY size alone.
 V0.1 describes differences between serialized repaints. A change to an
 escape sequence can shift many cells. After reassembly, Shellport decodes
 the latest validated image using the same `iq-vt100` 0.18.0 as the server.
-It still visits every cell of that image. Row equality includes inverse
-runs and positioned Unicode clusters. Unchanged rows keep their `Arc`,
+It still visits every cell of that image. Row equality includes colors,
+attributes, line wrapping, trailing padding, and positioned Unicode
+clusters. Unchanged rows keep their `Arc`,
 including across vertical moves. The cursor and input modes update separately.
 
 | Workload on a 120 x 36 screen | Reused rows | New rows |
@@ -341,13 +517,22 @@ The version-specific check uses rustup with the minimum toolchain installed.
 The loopback tests use both binaries built above or the paths in
 `SHELLPORT_SGD` and `SHELLPORT_SG`. They check idle and scrolling resizes,
 ordered paste through PTY echo, detach receipts, reattachment, a duplicate
-destination in a second tab, and owner and reader inspection alongside a
-live shell. To exercise hybrid login
+destination in a second tab, owner and reader inspection, and an observer
+reading both streams beside a live shell. The observer test then asks
+the owner to verify that neither collection offset moved. To exercise hybrid login
 as well, run both commands below.
 
 ```sh
 cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin sgd --features ml-kem
 cargo test --locked --features ml-kem --test loopback -- --ignored
+```
+
+To exercise file publication, no replacement, forward and reverse
+half-close, and cancellation on parent EOF, run
+
+```sh
+cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin sgd --features network,ml-kem
+cargo test --locked --all-features --test network -- --ignored
 ```
 
 To capture the Activity overview with the software renderer, run
@@ -372,13 +557,17 @@ in real time, so the exact lines will vary.
 
 ## Scope
 
-Shellport supports ShellGuard shells and read-only job inspection.
-Local PTYs, SSH transport, split panes, job submission, persistent history, and full
-IME support remain future work. The renderer preserves inverse cells and
-positions wide and combining text separately. Other styling is monochrome.
+Shellport supports ShellGuard shells, inspection, read-only output,
+and optional private network services.
+Local PTYs, SSH transport, job submission outside the fixture, persistent
+history, and full IME support remain future work. The grid preserves
+indexed and true colors, bold, faint, italic, underline, and inverse
+attributes. Wide and combining text stays pinned to its cells.
 V0.1 limits the viewport to 200 x 80. See [AGENTS.md](AGENTS.md) for
 design goals and profiling criteria.
 
-The repaint validator in `src/validate.rs` comes from the
-[ShellGuard renderer](https://github.com/iqlusioninc/shellguard/blob/008023034a9efb39e7de75446ffd81877cb0a262224e83d0bf165df2fd5a873e/shellguard/src/render.rs).
+The pinned ShellGuard terminal driver validates complete repaints before
+Shellport receives them. The tests in `src/validate.rs` exercise that same
+validator directly.
+
 Shellport is licensed under [Apache-2.0](LICENSE-APACHE) OR [MIT](LICENSE-MIT).

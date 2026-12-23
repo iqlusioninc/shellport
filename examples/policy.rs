@@ -8,10 +8,11 @@ use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
 const POLICIES: [&str; 8] = [
     "request", "reply", "sign", "input", "paste", "reserve", "focus", "ticket",
 ];
-const GATES: [(&str, u64); 7] = [
+const GATES: [(&str, u64); 8] = [
+    ("observer_limits", 8),
     ("launch_limits", 6),
-    ("job_signature", 6),
-    ("shell_signature", 5),
+    ("job_signature", 7),
+    ("shell_signature", 6),
     ("disclosure", 7),
     ("input_and_paste", 4),
     ("listener_exclusion", 3),
@@ -106,6 +107,7 @@ fn check_report(report: &Value) -> Result<()> {
         expected.insert(format!("authority::proofs::{name}"), count);
     }
     expected.insert("clipboard::ticket_uses_both_identities".to_owned(), 5);
+    expected.insert("observe::gap_is_monotone".to_owned(), 3);
     let total = expected.len();
     let covers = expected.values().sum::<u64>();
     let summary = &report["verification_results"]["summary"];

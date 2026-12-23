@@ -73,18 +73,21 @@ fn named_resume_is_bound_to_its_original_selector() {
     ] {
         assert!(
             permit
-                .with_request(candidate, false, |_| count += 1)
+                .with_request(None, candidate, false, |_| count += 1)
                 .is_none()
         );
     }
     assert!(
         permit
-            .with_request(original, true, |_| count += 1)
+            .with_request(None, original, true, |_| count += 1)
             .is_none()
     );
     assert_eq!(count, 0);
     for _ in 0..2 {
-        assert_eq!(permit.with_request(original, false, |r| r), Some(original));
+        assert_eq!(
+            permit.with_request(None, original, false, |r| r),
+            Some(original)
+        );
     }
 }
 
@@ -113,6 +116,7 @@ fn no_surface_can_authorize_other_wire_operations() {
         Jobs(Request::Start(id, [0; 16])),
         Jobs(Request::Attach(id)),
         Jobs(Request::Recover(id, [None; 2])),
+        Jobs(Request::Observe(id, [None; 2])),
         Jobs(Request::Stop(id)),
         Jobs(Request::Discard(id)),
     ] {
@@ -120,4 +124,91 @@ fn no_surface_can_authorize_other_wire_operations() {
         assert!(launch.query(true, request).is_none());
         assert!(launch.query(false, request).is_none());
     }
+}
+
+#[test]
+fn a_new_observer_login_cannot_replace_the_first_binding() {
+    let job = JobRef([7; 16]);
+    let binding = ObserverBinding::new(job, None);
+    let first = || ObserverPeer {
+        addr: "127.0.0.1:51822".parse().unwrap(),
+        peer: [4; 32],
+        user: "builder".to_owned(),
+        subject: Fingerprint::Sha256([5; 32]),
+    };
+    assert_eq!(binding.remember(first()).unwrap(), job);
+    for changed in [
+        ObserverPeer {
+            addr: "127.0.0.1:51821".parse().unwrap(),
+            ..first()
+        },
+        ObserverPeer {
+            peer: [6; 32],
+            ..first()
+        },
+        ObserverPeer {
+            user: "other".to_owned(),
+            ..first()
+        },
+        ObserverPeer {
+            subject: Fingerprint::Sha256([7; 32]),
+            ..first()
+        },
+    ] {
+        assert!(binding.remember(changed).is_err());
+        assert_eq!(binding.remember(first()).unwrap(), job);
+    }
+}
+
+#[test]
+fn observer_permission_binds_job_and_both_cursors() {
+    let job = JobRef([5; 16]);
+    let other = JobRef([6; 16]);
+    let cursor = [Some(311), None];
+    let launch = Args::parse_from([
+        "shellport",
+        "--observe",
+        &job.to_string(),
+        "-i",
+        "reader",
+        "host",
+    ])
+    .launch();
+    let permit = || launch.observe(job, cursor).unwrap();
+    assert!(launch.observe(other, cursor).is_none());
+    assert!(launch.query(true, Jobs(Request::Status(job))).is_none());
+    assert!(launch.query(false, Jobs(Request::Inspect(job))).is_none());
+    for candidate in [
+        Jobs(Request::Observe(job, [Some(311), Some(0)])),
+        Jobs(Request::Observe(job, [None, None])),
+        Jobs(Request::Observe(other, cursor)),
+        Jobs(Request::Recover(job, cursor)),
+        Jobs(Request::Status(job)),
+        Jobs(Request::Stop(job)),
+        Resume(None),
+    ] {
+        assert!(
+            permit()
+                .with_request(Some(job), candidate, false, |_| ())
+                .is_none()
+        );
+    }
+    let exact = Jobs(Request::Observe(job, cursor));
+    for scope in [None, Some(other), Some(job)] {
+        let mut calls = 0;
+        permit().with_request(scope, exact, false, |_| calls += 1);
+        assert_eq!(calls, usize::from(scope == Some(job)));
+    }
+    let gap = Reply::ObserveGap(job, [401, 0]);
+    assert!(matches!(
+        permit().answer(gap, false),
+        Some(Answer::Gap([401, 0]))
+    ));
+    assert!(permit().answer(gap, true).is_none());
+    assert!(
+        permit()
+            .answer(Reply::ObserveGap(other, [401, 0]), false)
+            .is_none()
+    );
+    assert!(permit().answer(Reply::Known(job), false).is_none());
 }

@@ -20,7 +20,13 @@ pub fn allowed(flags: [bool; 1], words: [u64; 2], ids: [[u8; 16]; 2]) -> bool {
     let v17 = ids[0] == ids[1];
     let v18 = v16 && v17;
     let v19 = v15 && v18;
-    let v20 = v14 || v19;
-    let v21 = v7 || v20;
-    v0 && v21
+    let v20 = words[0] == 5u64;
+    let v21 = words[1] == 5u64;
+    let v22 = ids[0] == ids[1];
+    let v23 = v21 && v22;
+    let v24 = v20 && v23;
+    let v25 = v19 || v24;
+    let v26 = v14 || v25;
+    let v27 = v7 || v26;
+    v0 && v27
 }

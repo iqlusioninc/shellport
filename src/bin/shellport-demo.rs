@@ -32,6 +32,13 @@ struct Args {
     /// Also start a dedicated jobs listener and a bounded sample command.
     #[arg(long)]
     jobs: bool,
+    /// Open a shell and a separate, read-only view of the sample output.
+    #[arg(long, requires = "jobs")]
+    watch: bool,
+    /// Review a single sample download beside the scrolling shell.
+    #[cfg(feature = "network")]
+    #[arg(long, conflicts_with = "jobs")]
+    network: bool,
     /// Client used only to submit the disposable sample.
     #[arg(long, env = "SHELLPORT_SG", default_value = "sg")]
     sg: PathBuf,
@@ -141,23 +148,27 @@ fn pair(client: &Path, host: &Path, jobs: bool) -> Result<()> {
         ],
     )?;
     if jobs {
-        keygen(client, &["-t", "ed25519", "-N", "", "-f", "reader"])?;
-        keygen(
-            client,
-            &[
-                "-s",
-                "../host/user_ca",
-                "-I",
-                "shellport-status",
-                "-n",
-                &format!("shellguard-status:{}", account()?),
-                "-O",
-                "clear",
-                "-V",
-                "-1m:+11m",
-                "reader.pub",
-            ],
-        )?;
+        // A lifecycle query and a live output stream require different
+        // principals. The fixture exercises both with independent keys.
+        for (file, role) in [("reader", "status"), ("observer", "observe")] {
+            keygen(client, &["-t", "ed25519", "-N", "", "-f", file])?;
+            keygen(
+                client,
+                &[
+                    "-s",
+                    "../host/user_ca",
+                    "-I",
+                    &format!("shellport-{role}"),
+                    "-n",
+                    &format!("shellguard-{role}:{}", account()?),
+                    "-O",
+                    "clear",
+                    "-V",
+                    "-1m:+11m",
+                    &format!("{file}.pub"),
+                ],
+            )?;
+        }
     }
     fs::remove_file(host.join("user_ca"))?;
     Ok(())
@@ -195,9 +206,13 @@ fn start(args: &Args, host: &Path, client: &Path, jobs: bool) -> Result<(Listene
             &pin("reader.pub")?,
             "--status-seconds",
             "600",
+            "--output-observer",
+            &pin("observer.pub")?,
+            "--observe-seconds",
+            "600",
         ]);
     }
-    let mut server = Listener(
+    let server = Listener(
         command
             .args(args.ml_kem.then_some("--ml-kem"))
             .arg("--config-dir")
@@ -215,6 +230,10 @@ fn start(args: &Args, host: &Path, client: &Path, jobs: bool) -> Result<(Listene
             .context("start sgd (use --sgd PATH to select a local build)")?,
     );
 
+    bound(server, "Listening on ")
+}
+
+fn bound(mut server: Listener, prefix: &'static str) -> Result<(Listener, SocketAddrV4)> {
     // Ask sgd for the actual bound address instead of guessing an unused
     // port. Continue draining the pipe for diagnostics after startup.
     let logs = server.0.stderr.take().context("missing sgd stderr")?;
@@ -223,7 +242,7 @@ fn start(args: &Args, host: &Path, client: &Path, jobs: bool) -> Result<(Listene
         for line in BufReader::new(logs).lines().map_while(Result::ok) {
             eprintln!("{line}");
             if let Some(endpoint) = line
-                .strip_prefix("Listening on ")
+                .strip_prefix(prefix)
                 .and_then(|rest| rest.split_whitespace().next())
                 .and_then(|s| s.parse::<SocketAddrV4>().ok())
             {
@@ -236,6 +255,79 @@ fn start(args: &Args, host: &Path, client: &Path, jobs: bool) -> Result<(Listene
         .context("waiting for sgd")?;
     ensure!(endpoint.ip().is_loopback(), "expected a loopback address");
     Ok((server, endpoint))
+}
+
+/// Use a fresh device pair and a certificate with only the download
+/// extension. Keep all paths under the temporary root for the whole run.
+#[cfg(feature = "network")]
+fn download(args: &Args, root: &Path, target: &mut String) -> Result<Listener> {
+    let client = root.join("receiver");
+    let server = root.join("sender");
+    keys::init(&client)?;
+    keys::init(&server)?;
+    fs::copy(client.join("public.key"), server.join("peer.pub"))?;
+    fs::copy(server.join("public.key"), client.join("peer.pub"))?;
+    keygen(&server, &["-t", "ed25519", "-N", "", "-f", "ca"])?;
+    keygen(&client, &["-t", "ed25519", "-N", "", "-f", "read"])?;
+    keygen(
+        &client,
+        &[
+            "-s",
+            "../sender/ca",
+            "-I",
+            "download",
+            "-n",
+            "shellguard-network:demo",
+            "-O",
+            "clear",
+            "-O",
+            "extension:permit-download@shellguard.sh",
+            "-V",
+            "-1m:+11m",
+            "read.pub",
+        ],
+    )?;
+    fs::remove_file(server.join("ca"))?;
+
+    const SAMPLE: &[u8] = b"Hello from a separate ShellGuard service.\n";
+    let source = root.join("sample.txt");
+    let dest = root.join("received.txt");
+    fs::write(&source, SAMPLE)?;
+    let listener = Listener(
+        Command::new(&args.sgd)
+            .args(args.ml_kem.then_some("--ml-kem"))
+            .arg("--config-dir")
+            .arg(&server)
+            .arg("--user-ca")
+            .arg(server.join("ca.pub"))
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "network",
+                "--name",
+                "sample",
+                "--user",
+                "demo",
+                "--lease-seconds",
+                &args.seconds.to_string(),
+                "--bytes",
+                &SAMPLE.len().to_string(),
+                "--download",
+            ])
+            .arg(source)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let (listener, addr) = bound(listener, "UDP bound ")?;
+    let dir = client.display();
+    target.push_str(&format!(" --network demo@{addr} --network-dir {dir} --network-identity {dir}/read --name sample --lease-seconds {} --bytes {} --download {}",
+        args.seconds, SAMPLE.len(), dest.display()));
+    println!(
+        "Select Network and click Save file. Inspect {} before closing the demo.",
+        dest.display()
+    );
+    Ok(listener)
 }
 
 // The fixture owns submission. The GUI never invokes sg or the generator.
@@ -319,21 +411,43 @@ fn main() -> Result<()> {
     };
     let switch = if args.ml_kem { "--ml-kem " } else { "" };
     let mut target = format!("{switch}--config-dir {dir} -i {dir}/id_ed25519 {endpoint}");
+    #[cfg(feature = "network")]
+    let _service = args
+        .network
+        .then(|| download(&args, &root, &mut target))
+        .transpose()?;
     let mut jobs = None;
     if args.jobs {
         let (listener, addr) = start(&args, &host, &client, true)?;
         let job = submit(&args, &client, addr)?;
         println!("Reader: {switch}--config-dir {dir} -i {dir}/reader --status {job} {addr}");
-        target.push_str(&format!(" --jobs-endpoint {addr} --inspect {job}"));
+        println!("Observer: {switch}--config-dir {dir} -i {dir}/observer --observe {job} {addr}");
+        if args.watch {
+            target.push_str(&format!(
+                " --jobs-endpoint {addr} --observer-identity {dir}/observer --observe {job}"
+            ));
+        } else {
+            target.push_str(&format!(" --jobs-endpoint {addr} --inspect {job}"));
+        }
         jobs = Some(listener);
     }
     if args.launch {
         println!("Opening Shellport. Close the window to stop the demo.");
-        if args.jobs {
+        if args.jobs && !args.watch {
             println!("Choose Jobs to inspect the sample. Press Refresh for new offsets.");
         }
     } else {
         println!("Run this command in another terminal in the Shellport project.");
+        #[cfg(feature = "network")]
+        let features = if args.network {
+            if args.ml_kem {
+                " --features network,ml-kem"
+            } else {
+                " --features network"
+            }
+        } else {
+            features
+        };
         println!("cargo run --locked{features} -- {target}");
     }
     println!("Listener stops after {} seconds or Ctrl-C.", args.seconds);

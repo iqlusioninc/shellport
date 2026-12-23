@@ -57,9 +57,9 @@ macro_rules! policy {
 
 // One more than each program's instruction count. Checked unwinding
 // makes a longer program fail verification until its bound is reviewed.
-policy!(request, 51);
-policy!(reply, 47);
-policy!(sign, 5);
+policy!(request, 77);
+policy!(reply, 59);
+policy!(sign, 7);
 policy!(focus, 8);
 policy!(ticket, 6);
 policy!(input, 9);
@@ -67,19 +67,25 @@ policy!(paste, 16);
 policy!(reserve, 10);
 
 use crate::args::Launch;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
     Hash, SessionRequest,
     auth::Identity,
     jobs::{JobRef, Reply, Request, State, Summary},
 };
-use std::path::Path;
+use ssh_key::{Certificate, Fingerprint, HashAlg};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 #[derive(Clone, Copy)]
 enum Surface {
     Terminal = 0,
     Owner = 1,
     Reader = 2,
+    Observer = 3,
 }
 
 // These are local fact slots, never wire discriminants. Adding a protocol
@@ -91,6 +97,7 @@ enum Verb {
     Lookup = 2,
     Inspect = 3,
     Status = 4,
+    Observe = 5,
 }
 
 fn verb(request: SessionRequest) -> Option<Verb> {
@@ -100,6 +107,7 @@ fn verb(request: SessionRequest) -> Option<Verb> {
         SessionRequest::Jobs(Request::Lookup(_)) => Verb::Lookup,
         SessionRequest::Jobs(Request::Inspect(_)) => Verb::Inspect,
         SessionRequest::Jobs(Request::Status(_)) => Verb::Status,
+        SessionRequest::Jobs(Request::Observe(..)) => Verb::Observe,
         SessionRequest::List
         | SessionRequest::Exec(_)
         | SessionRequest::Recover(..)
@@ -127,7 +135,13 @@ pub(crate) struct Permit {
 impl Launch {
     fn issue(self, surface: Surface, request: SessionRequest) -> Option<Permit> {
         let action = verb(request)?;
-        request::allowed(self.flags(), [surface as u64, action as u64], []).then_some(Permit {
+        // Only Observe can use these ID slots. In particular, zero is a
+        // valid identifier, never an absence flag or a wildcard.
+        let ids = match request {
+            SessionRequest::Jobs(Request::Observe(job, _)) => [self.observer_job()?.0, job.0],
+            _ => [[0; 16]; 2],
+        };
+        request::allowed(self.flags(), [surface as u64, action as u64], ids).then_some(Permit {
             launch: self,
             request,
         })
@@ -135,6 +149,13 @@ impl Launch {
 
     pub(crate) fn terminal(self, request: SessionRequest) -> Option<Permit> {
         self.issue(Surface::Terminal, request)
+    }
+
+    pub(crate) fn observe(self, job: JobRef, offsets: [Option<u64>; 2]) -> Option<Permit> {
+        self.issue(
+            Surface::Observer,
+            SessionRequest::Jobs(Request::Observe(job, offsets)),
+        )
     }
 
     pub(crate) fn query(self, reader: bool, request: SessionRequest) -> Option<Permit> {
@@ -157,6 +178,7 @@ pub(crate) enum Answer {
     Follow(Permit),
     Owner(JobRef, State),
     Reader(JobRef, Summary),
+    Gap([u64; 2]),
     Unknown,
     Unseen,
 }
@@ -170,16 +192,32 @@ impl Permit {
     // frozen request to the effect even if the callback supplied a copy.
     fn with_request<T>(
         &self,
+        observer_job: Option<JobRef>,
         candidate: SessionRequest,
         cancelled: bool,
         effect: impl FnOnce(SessionRequest) -> T,
     ) -> Option<T> {
-        sign::allowed([cancelled, candidate == self.request], [], []).then(|| effect(self.request))
+        let expected = match self.request {
+            SessionRequest::Jobs(Request::Observe(job, _)) => Some(job),
+            _ => None,
+        };
+        sign::allowed(
+            [
+                cancelled,
+                candidate == self.request,
+                observer_job == expected,
+            ],
+            [],
+            [],
+        )
+        .then(|| effect(self.request))
     }
 
     pub(crate) fn answer(self, reply: Reply, cancelled: bool) -> Option<Answer> {
         let requested = match self.request {
-            SessionRequest::Jobs(Request::Inspect(job) | Request::Status(job)) => job.0,
+            SessionRequest::Jobs(
+                Request::Inspect(job) | Request::Status(job) | Request::Observe(job, _),
+            ) => job.0,
             SessionRequest::Jobs(Request::Lookup(_)) => [0; 16], // unused for lookup
             _ => return None,
         };
@@ -189,6 +227,7 @@ impl Permit {
             Reply::Summary(job, _) => (2, job.0),
             Reply::Unknown => (3, [0; 16]),
             Reply::Unseen => (4, [0; 16]),
+            Reply::ObserveGap(job, _) => (5, job.0),
             Reply::Conflict | Reply::Window(_) | Reply::Upload(..) | Reply::DeadlineRefused => {
                 return None;
             }
@@ -207,6 +246,7 @@ impl Permit {
             ),
             Reply::Status(job, state) => Answer::Owner(job, state),
             Reply::Summary(job, summary) => Answer::Reader(job, summary),
+            Reply::ObserveGap(_, offsets) => Answer::Gap(offsets),
             Reply::Unknown => Answer::Unknown,
             Reply::Unseen => Answer::Unseen,
             _ => return None,
@@ -214,10 +254,77 @@ impl Permit {
     }
 }
 
+// A grant to skip missing bytes applies only to the original destination
+// and identity. Keep public metadata across logins, never an SSH private key.
+#[derive(PartialEq)]
+struct ObserverPeer {
+    addr: SocketAddr,
+    peer: Hash,
+    user: String,
+    subject: Fingerprint,
+}
+
+pub(crate) struct ObserverBinding {
+    job: JobRef,
+    terminal_certificate: Option<PathBuf>,
+    original: OnceLock<ObserverPeer>,
+}
+
+impl ObserverBinding {
+    pub(crate) fn new(job: JobRef, terminal_certificate: Option<PathBuf>) -> Self {
+        Self {
+            job,
+            terminal_certificate,
+            original: OnceLock::new(),
+        }
+    }
+
+    fn check(
+        &self,
+        certificate: &Path,
+        user: &str,
+        addr: SocketAddr,
+        peer: Hash,
+    ) -> Result<JobRef> {
+        // The two listeners can authorize the same subject under different
+        // certificates. Check the public subjects, including copied keys.
+        // As with pairing files, we trust local files during a single load.
+        let subject = |path: &Path| -> Result<Fingerprint> {
+            Ok(Certificate::read_file(path)?
+                .public_key()
+                .fingerprint(HashAlg::Sha256))
+        };
+        let key = subject(certificate)?;
+        if let Some(path) = &self.terminal_certificate {
+            ensure!(
+                subject(path).context("read terminal certificate")? != key,
+                "Terminal and observer require different SSH keys"
+            );
+        }
+        self.remember(ObserverPeer {
+            addr,
+            peer,
+            user: user.to_owned(),
+            subject: key,
+        })
+    }
+
+    fn remember(&self, current: ObserverPeer) -> Result<JobRef> {
+        if let Err(again) = self.original.set(current) {
+            ensure!(
+                self.original.get() == Some(&again),
+                "Observer destination or identity changed. Start a new observation."
+            );
+        }
+        Ok(self.job)
+    }
+}
+
 /// The rest of the app never gets an unrestricted identity from this loader.
 pub(crate) struct Signer {
     identity: Identity,
     user: String,
+    observer_job: Option<JobRef>,
 }
 
 impl Signer {
@@ -225,10 +332,22 @@ impl Signer {
         clippy::disallowed_methods,
         reason = "the identity stays private to this signer"
     )]
-    pub(crate) fn load(private: &Path, certificate: &Path, user: String) -> Result<Self> {
+    pub(crate) fn load(
+        private: &Path,
+        certificate: &Path,
+        user: String,
+        observer: Option<&ObserverBinding>,
+        addr: SocketAddr,
+        peer: Hash,
+    ) -> Result<Self> {
+        let identity = Identity::load(private, certificate)?;
+        let observer_job = observer
+            .map(|binding| binding.check(certificate, &user, addr, peer))
+            .transpose()?;
         Ok(Self {
-            identity: Identity::load(private, certificate)?,
+            identity,
             user,
+            observer_job,
         })
     }
 
@@ -245,7 +364,7 @@ impl Signer {
         cancelled: bool,
     ) -> Result<Vec<u8>> {
         permit
-            .with_request(candidate, cancelled, |request| {
+            .with_request(self.observer_job, candidate, cancelled, |request| {
                 self.identity.sign(binding, nonce, &self.user, request)
             })
             .context("Cancelled or changed login request")?

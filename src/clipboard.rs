@@ -198,16 +198,16 @@ mod tests {
     use super::*;
     use crate::{Args, Latest, Page};
     use clap::Parser;
-    use std::sync::mpsc::{Receiver, sync_channel};
+    use tokio::sync::mpsc::{Receiver, channel};
 
     fn pane() -> (Shellport, Receiver<Input>) {
-        let (send, rx) = sync_channel(INPUT_LIMIT);
+        let (send, rx) = channel(INPUT_LIMIT);
         let connection = Connection {
             tab_host: Some("example".into()),
             tab_destination: Some("example".into()),
             focus: Default::default(),
             send,
-            cancel: Arc::default(),
+            cancel: Default::default(),
             deferred: Default::default(),
             prompt: None,
         };
@@ -225,13 +225,13 @@ mod tests {
         (app, rx)
     }
 
-    fn keys(rx: &Receiver<Input>, expected: &[u8]) {
+    fn keys(rx: &mut Receiver<Input>, expected: &[u8]) {
         assert!(matches!(rx.try_recv(), Ok(Input::Keys(b)) if b.as_slice() == expected));
     }
 
     #[test]
     fn scoped_handles_preserve_focus_and_queue_order() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         app.set_focused(false);
         assert!(app.input_writer().is_none());
         assert!(app.detach_handle().is_none());
@@ -242,7 +242,7 @@ mod tests {
         app.input_writer()
             .unwrap()
             .key(Key::Enter, false, false, false);
-        keys(&rx, b"\r");
+        keys(&mut rx, b"\r");
         assert!(app.detach_handle().unwrap().detach());
         assert!(app.input_writer().is_none());
         assert!(app.detach_handle().is_none());
@@ -252,14 +252,14 @@ mod tests {
 
     #[test]
     fn focus_tickets_survive_repaints_but_never_revive() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         let first = app.begin_paste().unwrap();
         app.latest
             .publish(crate::Update::Screen(app.size, Arc::new("again".into())));
         app.poll();
         app.set_focused(true);
         app.finish_paste(first, "ok");
-        keys(&rx, b"ok");
+        keys(&mut rx, b"ok");
 
         let old = app.begin_paste().unwrap();
         app.set_focused(false);
@@ -270,12 +270,12 @@ mod tests {
         assert!(!app.finish_paste(wrong, "stale"));
         assert!(rx.try_recv().is_err());
         app.finish_paste(new, "fresh");
-        keys(&rx, b"fresh");
+        keys(&mut rx, b"fresh");
     }
 
     #[test]
     fn blur_retires_the_ticket_and_typeahead_even_after_refocus() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         let late = app.begin_paste().unwrap();
         app.key(Key::Enter, false, false, false);
         assert!(app.set_focused(false));
@@ -286,13 +286,13 @@ mod tests {
         assert!(!app.finish_paste(late, "wrong tab"));
         assert!(rx.try_recv().is_err());
         app.finish_paste(new, "ok");
-        keys(&rx, b"ok");
+        keys(&mut rx, b"ok");
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn slow_clipboard_keeps_keys_resizes_and_detach_in_order() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         let first = app.begin_paste().unwrap();
         app.key(Key::Enter, false, false, false);
         app.resize(90, 20);
@@ -302,10 +302,10 @@ mod tests {
         assert!(!app.finish_paste(second, "two"));
         assert!(rx.try_recv().is_err());
         app.finish_paste(first, "one");
-        keys(&rx, b"one");
-        keys(&rx, b"\r");
+        keys(&mut rx, b"one");
+        keys(&mut rx, b"\r");
         assert!(matches!(rx.try_recv(), Ok(Input::Resize(90, 20))));
-        keys(&rx, b"two");
+        keys(&mut rx, b"two");
         assert!(matches!(rx.try_recv(), Ok(Input::Detach)));
         assert!(rx.try_recv().is_err());
     }
@@ -315,7 +315,7 @@ mod tests {
         let (mut old, _) = pane();
         let stale = old.begin_paste().unwrap();
         drop(old);
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         let pending = app.begin_paste().unwrap();
         app.key(Key::Enter, false, false, false);
         app.resize(96, 24);
@@ -328,13 +328,13 @@ mod tests {
         assert!(app.cancel_paste());
         assert!(!app.finish_paste(blurred, "unfocused"));
         app.paste("ok");
-        keys(&rx, b"ok");
+        keys(&mut rx, b"ok");
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn line_breaks_require_explicit_consent_without_bracketing() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         let pending = app.begin_paste().unwrap();
         app.key(Key::Enter, false, false, false);
         assert!(app.finish_paste(pending, "one\r\ntwo"));
@@ -344,17 +344,17 @@ mod tests {
         assert!(!app.key(Key::Text("y".into()), false, false, false));
         assert!(rx.try_recv().is_err());
         assert!(app.key(Key::Text("y".into()), true, false, false));
-        keys(&rx, b"one\rtwo");
+        keys(&mut rx, b"one\rtwo");
         assert!(rx.try_recv().is_err());
         assert!(app.frame().rows[0].text.starts_with("prompt"));
         app.display.modes.paste = true;
         assert!(!app.paste("one\ntwo"));
-        keys(&rx, b"\x1b[200~one\rtwo\x1b[201~");
+        keys(&mut rx, b"\x1b[200~one\rtwo\x1b[201~");
     }
 
     #[test]
     fn dragging_a_window_while_pasting_keeps_only_the_final_size() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         assert!(app.paste("one\ntwo"));
         for i in 0..2 * INPUT_LIMIT {
             app.resize(80 + (i % 2) as u16, 12);
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn short_window_keeps_the_paste_decision_visible() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         app.resize(80, 2);
         assert!(matches!(rx.try_recv(), Ok(Input::Resize(80, 2))));
         assert!(app.paste("one\ntwo"));
@@ -381,14 +381,14 @@ mod tests {
         app.resize(80, 1);
         assert!(app.frame().rows[0].text.contains("Ctrl-Y"));
         assert!(app.key(Key::Text("y".into()), true, false, false));
-        keys(&rx, b"one\rtwo");
+        keys(&mut rx, b"one\rtwo");
         assert!(matches!(rx.try_recv(), Ok(Input::Resize(80, 1))));
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
     fn rejection_cannot_be_overridden_and_prompt_survives_resize() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         app.resize(1, 1);
         assert!(app.paste("prefix\x1b[201~suffix"));
         assert!(app.resize(80, 10));
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn overload_is_visible_even_when_triggered_by_layout() {
-        let (mut app, rx) = pane();
+        let (mut app, mut rx) = pane();
         let pending = app.begin_paste().unwrap();
         for _ in 1..INPUT_LIMIT {
             app.key(Key::Enter, false, false, false);

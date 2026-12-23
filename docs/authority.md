@@ -7,13 +7,29 @@ or job ID. This boundary helps cooperating Rust code avoid accidental
 authority. It cannot confine native code with access to local keys or
 replace ShellGuard authentication.
 
+The [delegation rule](../AGENTS.md#delegation) applies at each boundary.
+The worker passes the selected request to the ShellGuard Tokio driver
+and checks the driver's candidate against its permit on every signature.
+The terminal and output drivers consume the link. The inspection driver
+may retain the link for a separately authorized lookup follow-up. The
+window receives events and scoped handles. It never gets a live link.
+
 ## One input event
 
 The native window tracks activation even while the Jobs tab is visible.
 It starts inactive until Rune reports focus. On activation, deactivation,
 selection and pane creation it applies [the focus policy](../policy/focus.shk)
 to every pane. Jobs has no selected terminal. A tab switch on a blurred
-window cannot reactivate input.
+window cannot reactivate input. A split makes two surfaces visible, but
+the focus policy still selects at most one terminal. Each pane borrows
+its own ResizeHandle. Expanding either one preserves the other worker.
+
+Actions, Find, and selection take keyboard focus away from all terminals.
+They revoke pending clipboard tickets and queued typeahead. Search and
+copy use a pinned frame with shared rows. The frozen image is discarded
+on blur, dismissal, or a tab change. Copying is an explicit disclosure to
+the system clipboard. A local menu item can select a tab or change its
+layout, but the filter can never supply text for a process to execute.
 
 The window routes local shortcuts first. On a live pane, Shikaku checks
 launch intent, focus, liveness, and the absence of a prompt. The pane then
@@ -56,12 +72,103 @@ public interfaces and borrow lifetimes. The clipboard proof varies focus
 independently of queue identity. See [the policy checks](../policy/README.md) for the
 assumptions about event delivery, identity, and the transport.
 
+## One output observer
+
+The experimental jobs protocol has distinct status, observation, and
+owner requests. A standalone `--observe` window holds one JobObserver
+and offers no terminal, arbitrary target field, or owner inspector. A
+paired launch moves the observer identity and job out of the launch
+arguments before creating the independent terminal. The trusted window
+can operate both views. Their workers receive different permits.
+This is a client-side boundary within one process.
+
+The jobs listener can compare its own owner and observer pins. It has no
+evidence of the terminal key accepted by another listener. For paired
+launches the observer worker compares the public subjects of the two
+configured certificates before contacting the jobs listener. It has no
+need for the terminal private key. A repeated path, a symlink or a copy
+of the same key cannot provide an independent subject.
+
+The first observer login records the resolved socket address, paired
+server public key, account and observer subject. Subsequent logins from
+that handle must match. Renewal under the same SSH key is allowed.
+This check applies to a fresh login after a gap. It leaves roaming and
+rekeying on an existing attachment alone. The client trusts local
+configuration and stable files during loading. ShellGuard loads the
+identity and Shellport reads the public certificate separately.
+
+Observation admits only the designated observer slot. Its mailbox holds
+one recent pair of plain text tails with independent byte counts. Neither
+the UI nor the log can choose replacement cursors. At a gap the ShellGuard
+driver freezes both streams and returns the two committed offsets.
+Shellport checks those against its own byte counts. The worker takes
+the later of each consumed offset and the server's earliest available byte.
+A gap button belongs to the exact snapshot that offered those offsets.
+Choosing it starts a fresh signed observation of the same job with empty
+tails. Closing the view locally cannot certify receipt of a Leave message.
+While running, a hidden observer still follows the live streams.
+
+Stop clears the displayed tails. Expiry or revocation ends delivery and
+can leave already received text visible. No revocation can retract text
+that has already reached a reader or the clipboard. Treat the local
+screen, including any screenshots, as sensitive.
+
+## One network service
+
+The service-only window supplies the same no-login fact to the request
+policy as a list-only launch. Extracting the service leaves that fact
+intact. In a split the shell uses its own launch options and normal login
+policy. Neither view can derive service permission from a Jobs reference,
+terminal prompt, peer label, or active session.
+
+The local command line selects the service. All clones of the launch
+share one extraction of the [powerbox](../DESIGN.md#the-powerbox).
+Its `Summary` is ordinary display data. The chooser can drop the offer
+or consume it for a `Plan` with the same or a shorter local lifetime.
+The only consumer of that plan starts one worker. The resulting `Running`
+handle can poll and stop the worker. The window requires an active, focused Network
+pane and retires button callbacks on focus, lease, or modal changes. Selecting
+an inactive pane only moves focus. The reservation table keeps a second
+worker off an occupied UDP endpoint until the previous child exits.
+
+The GUI invokes its installed sibling directly with separate arguments
+and a cleared environment. The worker alone opens the service credentials
+and calls `Service::connect`. ShellGuard binds the operation to its own
+authenticated exchange and enforces certificate and listener policy. The
+GUI never chooses private TCP packets or sends remote shell commands to
+implement this operation. The service has no input stream from a pane.
+
+The adapter selects local files after service authorization. It pins a
+directory and a single leaf for `cap-async`. A blocking disk task can
+write private staging bytes. The adapter retains the final publication
+decision and checks the stream and grant again before committing. The
+path was a local choice and never travels in the service request.
+
+One byte on the private pipe starts the child. Closing the pipe requests
+shutdown through the adapter's signal handler. The child imposes a short
+shutdown limit if local I/O stalls. An abrupt exit can leave a staging
+file. A zero exit from a file operation means the adapter completed its
+publication protocol. Once started, any other result is uncertain. The
+only diagnostic used for display is the bound local loopback port.
+
+These boundaries assume a trusted local installation, stable pairing and
+credential files, and a source controlled by the sender throughout a copy.
+Separate paths do not establish distinct cryptographic identities. The
+worker runs under the operator's UID. It provides a separate lifetime and
+signal context, without OS isolation from other code under that UID. The
+loopback listener can be used by other local processes. Review the two
+host roles before exposing any backend, especially a reverse forward.
+
 ## Activity and workflow history
 
 Activity reads a terminal's last reported state and the snapshot obtained
 through Jobs. Opening a row selects the corresponding local tab. The
 restricted status window has no Activity tab. A terminal's request for
-permission is a display hint. Selecting it sends no answer.
+permission is a display hint. Selecting it sends no answer. An output
+interruption contributes its delivery state, never its log contents.
+A local dismissal belongs to the current occurrence. The worker gives
+a fresh identity to a repeated PTY hint after a clear, even when the
+intermediate screen is coalesced before the next paint.
 
 A terminal slot can hold a different connection on the next visit.
 Leaving Activity, losing window focus or changing filters clears the
@@ -79,11 +186,11 @@ halts the run. An ambiguous dispatch needs reconciliation before retry.
 Closing the view should leave the runner alone.
 
 The existing status summary cannot establish success or identify the
-current step. A future progress reader should expose the approved step
-labels, ordinal, total, and outcome. Give log access separately, scoped
-to a run, step, attempt, and stream. Live tail and historical reads should
-use independent offsets, report retention gaps, and leave the owner's
-collection cursor alone. Neither operation implies retry or cancellation.
+current step. Today's output observer follows a command, with no
+workflow identity. A future progress reader should expose the approved
+step labels, ordinal, total, and outcome. Give log access separately,
+scoped to a run, step, attempt, and stream. Neither read operation
+implies retry or cancellation.
 
 If independent automation clients arrive, give each a private table of
 these objects. The dispatcher chooses the table from the authenticated

@@ -12,11 +12,17 @@ name = "shellport"
 path = "src/main.rs"
 required-features = ["rune"]
 
+[[bin]]
+name = "shellport-network"
+path = "src/bin/shellport-network.rs"
+required-features = ["network"]
+
 [features]
 default = ["rune"]
 rune = ["dep:rune"]
 snapshots = ["rune", "rune/tooling"]
 ml-kem = ["shellguard-client/ml-kem", "shellguard-protocol/ml-kem"]
+network = ["dep:shellguard-network"]
 
 [dependencies]
 anyhow = "1"
@@ -27,10 +33,14 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "ef43ad63b335ac9c91384
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+shellguard = { path = "deps/shellguard/shellguard", default-features = false, features = ["tokio"] }
 shellguard-client = { path = "deps/shellguard/shellguard-client" }
+shellguard-network = { path = "deps/shellguard/shellguard-network", optional = true, default-features = false, features = ["services"] }
 shellguard-protocol = { path = "deps/shellguard/shellguard-protocol" }
 signal-hook = "0.4"
+ssh-key = { version = "0.7.1", default-features = false, features = ["std"] }
 tempfile = "3"
+tokio = { version = "1.55", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
 unicode-width = "0.2"
 vt100 = { package = "iq-vt100", version = "0.18.0", default-features = false }
 zeroize = "1"

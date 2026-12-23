@@ -2,86 +2,18 @@
 //! an independent block. The same `Rc<GridRow>` keeps Rune's layout and
 //! (when the atlas and clip allow it) cached drawing instances alive.
 
+mod paint;
 mod ui;
-use rune::{
-    AppSpec, Color, Cx, El, GridRow, Key, KeyEvent, Span, TextStyle, Tx, Waker, col, el, grid,
-};
-use shellport::{Args, Frame, Key as InputKey, Row, Shellport};
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
+mod workspace;
 
-const CW: f32 = 9.;
-const CH: f32 = 19.;
-const PAD: f32 = 8.;
+use paint::Cache;
+use rune::{AppSpec, Color, Cx, El, Key, KeyEvent, Tx, Waker, col};
+use shellport::{Args, Key as InputKey, Shellport};
+use std::cell::RefCell;
+use workspace::{Metrics, Split};
 
-fn white() -> Color {
-    Color::srgb_u8(255, 255, 255)
-}
 fn black() -> Color {
     Color::srgb_u8(0, 0, 0)
-}
-
-fn layout(row: &Row) -> GridRow {
-    let style = TextStyle::new(15., 400.).lh(CH).mono();
-    let spans = row
-        .inverse
-        .iter()
-        .map(|range| {
-            Span::new(range.start as usize, range.end as usize)
-                .color(black())
-                .mono()
-        })
-        .collect();
-    let mut shaped = GridRow::new(row.text.clone(), spans, style).byte_order(true);
-    for range in &row.inverse {
-        shaped = shaped.fill(range.start, range.end, white());
-    }
-    for glyph in &row.glyphs {
-        let inverse = row.inverse.iter().any(|r| r.contains(&glyph.col));
-        shaped = shaped.cell(
-            glyph.col,
-            glyph.width,
-            glyph.text.clone(),
-            style,
-            if inverse { black() } else { white() },
-        );
-    }
-    shaped
-}
-
-/// The old rows own their Arc while pointers are used as keys. Retain a
-/// single generation, including rows translated vertically by scrolling.
-#[derive(Default)]
-struct Cache {
-    rows: Vec<(Arc<Row>, Rc<GridRow>)>,
-}
-
-impl Cache {
-    fn prepare(&mut self, frame: &Frame) -> Vec<Rc<GridRow>> {
-        if self.rows.len() != frame.rows.len()
-            || self
-                .rows
-                .iter()
-                .zip(&frame.rows)
-                .any(|((old, _), new)| !Arc::ptr_eq(old, new))
-        {
-            let mut cached: HashMap<_, _> = self
-                .rows
-                .iter()
-                .map(|(row, shaped)| (Arc::as_ptr(row), shaped.clone()))
-                .collect();
-            self.rows = frame
-                .rows
-                .iter()
-                .map(|row| {
-                    let grid = cached
-                        .entry(Arc::as_ptr(row))
-                        .or_insert_with(|| Rc::new(layout(row)));
-                    (row.clone(), grid.clone())
-                })
-                .collect();
-        }
-        self.rows.iter().map(|(_, line)| line.clone()).collect()
-    }
 }
 
 // Cmd-1 and Cmd-2 stay pinned to the original terminal and Jobs. Extra
@@ -93,7 +25,14 @@ struct Window {
     wake: Option<Waker>,
     ports: [Option<Shellport>; TERMINALS],
     last_terminal: usize,
-    cache: RefCell<Cache>,
+    caches: [RefCell<Cache>; TERMINALS],
+    metrics: Metrics,
+    rects: [[f32; 4]; TERMINALS],
+    split: Option<Split>,
+    tools: ui::tools::Tools,
+    output: Option<ui::output::Panel>,
+    #[cfg(feature = "network")]
+    network: Option<ui::network::Panel>,
     block_repeat: bool,
     active: bool,
     jobs: ui::Jobs,
@@ -106,6 +45,9 @@ enum Tab {
     Terminal(usize),
     Jobs,
     Activity,
+    Output,
+    #[cfg(feature = "network")]
+    Network,
 }
 
 impl Tab {
@@ -114,6 +56,9 @@ impl Tab {
             Self::Terminal(0) => 1,
             Self::Jobs => 2,
             Self::Activity => 0,
+            Self::Output => 10,
+            #[cfg(feature = "network")]
+            Self::Network => 11,
             Self::Terminal(n) => n + 2,
         }
     }
@@ -121,13 +66,28 @@ impl Tab {
 
 impl Window {
     fn new(mut args: Args) -> Self {
+        #[cfg(feature = "network")]
+        let network = args.take_network().map(ui::network::Panel::new);
+        let observer = args.take_observer();
+        let standalone = observer.is_some() && !args.permits_terminal();
+        let split = (observer.is_some() && !standalone).then_some(Split::beside(Tab::Output));
         let inspection = args.take_inspection();
-        let tab = if args.activity_demo {
+        let tab = if standalone {
+            Tab::Output
+        } else if args.activity_demo {
             Tab::Activity
         } else if inspection.is_some() && args.target().is_none() {
             Tab::Jobs
         } else {
             Tab::Terminal(0)
+        };
+        #[cfg(feature = "network")]
+        let (tab, split) = if network.is_none() {
+            (tab, split)
+        } else if args.permits_terminal() {
+            (Tab::Terminal(0), Some(Split::beside(Tab::Network)))
+        } else {
+            (Tab::Network, None)
         };
         Self {
             activity: ui::activity::Board::new(args.activity_demo),
@@ -135,7 +95,14 @@ impl Window {
             wake: None,
             ports: std::array::from_fn(|_| None),
             last_terminal: 0,
-            cache: RefCell::default(),
+            caches: std::array::from_fn(|_| RefCell::default()),
+            metrics: Metrics::default(),
+            rects: [[0.; 4]; TERMINALS],
+            split,
+            tools: ui::tools::Tools::default(),
+            output: observer.map(ui::output::Panel::new),
+            #[cfg(feature = "network")]
+            network,
             block_repeat: false,
             active: false,
             jobs: ui::Jobs::new(inspection),
@@ -172,26 +139,45 @@ impl Window {
         if self.last_terminal == index {
             self.last_terminal = 0;
         }
+        if self
+            .split
+            .is_some_and(|split| split.panes.contains(&Tab::Terminal(index)))
+        {
+            self.split = None;
+        }
         self.ports[index] = None;
+        self.rects[index] = [0.; 4];
+        self.caches[index].take();
         tx.settle();
     }
 
     // The native window owns focus even when no terminal view is mounted.
     // A selection alone cannot reactivate a pane after deactivation.
     fn sync_focus(&mut self) {
+        #[cfg(feature = "network")]
+        if let Some(panel) = &mut self.network {
+            panel.focus(self.active && self.tab == Tab::Network && !self.tools.modal());
+        }
         let selected = match self.tab {
-            Tab::Jobs | Tab::Activity => None,
             Tab::Terminal(index) => Some(index),
+            _ => None,
         };
         for (index, slot) in self.ports.iter_mut().enumerate() {
             if let Some(port) = slot {
-                port.set_window_focus(self.active, selected, index);
+                port.set_window_focus(self.active && !self.tools.modal(), selected, index);
             }
         }
     }
 
     fn select(&mut self, tab: Tab, tx: &mut Tx) {
-        if self.tab == tab || !self.args.permits_terminal() {
+        #[cfg(feature = "network")]
+        if tab == Tab::Network && self.network.is_none() {
+            return;
+        }
+        if self.tab == tab
+            || !self.args.permits_terminal()
+            || (tab == Tab::Output && self.output.is_none())
+        {
             return;
         }
         if let Tab::Terminal(index) = tab
@@ -205,6 +191,7 @@ impl Window {
         } else if self.tab == Tab::Activity {
             self.activity.retire_selection();
         }
+        self.tools.clear();
         self.tab = tab;
         self.sync_focus();
         self.block_repeat = true;
@@ -213,6 +200,9 @@ impl Window {
         tx.settle();
         tx.blur();
         match tab {
+            #[cfg(feature = "network")]
+            Tab::Network => tx.set_title("Shellport - Network"),
+            Tab::Output => tx.set_title("Shellport - Read-only output"),
             Tab::Activity => {
                 tx.set_title("Shellport - Activity");
                 self.activity.close_detail();
@@ -237,28 +227,37 @@ impl Window {
     }
 
     fn poll(&mut self, tx: &mut Tx) -> bool {
-        match self.tab {
-            Tab::Activity => {
-                // Re-arm every mailbox even if a previous one changed.
-                // Leave the newest screen queued until its pane is visible.
-                let mut changed = false;
-                for port in self.ports.iter_mut().flatten() {
-                    changed |= port.poll_activity();
-                }
-                if changed {
-                    tx.instant();
-                }
-                changed
-            }
-            Tab::Terminal(_) => self.update(tx, Shellport::poll),
-            Tab::Jobs => {
-                let changed = self.jobs.poll();
-                if changed {
-                    tx.instant();
-                }
-                changed
+        // Re-arm activity on *every* worker, but only decode visible screens.
+        // A hidden worker holds at most one complete, validated repaint.
+        let split = self.visible_split();
+        let mut changed = false;
+        for index in 0..TERMINALS {
+            let tab = Tab::Terminal(index);
+            if self.tab == tab {
+                changed |= self.update(tx, Shellport::poll);
+            } else if let Some(port) = self.ports[index].as_mut() {
+                changed |= if split.is_some_and(|pair| pair.panes.contains(&tab)) {
+                    port.poll()
+                } else {
+                    port.poll_activity()
+                };
             }
         }
+        if self.tab == Tab::Jobs {
+            changed |= self.jobs.poll();
+        }
+        if let Some(output) = self.output.as_mut() {
+            changed |= output.poll();
+        }
+        #[cfg(feature = "network")]
+        if let Some(panel) = &mut self.network {
+            changed |= panel.poll();
+        }
+        changed |= ui::activity::refresh(self);
+        if changed {
+            tx.instant();
+        }
+        changed
     }
 
     // Only local state can set the native title. A remote process may
@@ -288,9 +287,17 @@ impl Window {
 fn setup(state: &mut Window, wake: Waker) {
     state.wake = Some(wake.clone());
     match state.tab {
-        Tab::Terminal(index) => state.ports[index] = Some(Shellport::new(state.args.clone(), wake)),
+        Tab::Terminal(index) => {
+            state.ports[index] = Some(Shellport::new(state.args.clone(), wake.clone()))
+        }
         Tab::Jobs => state.open_jobs(),
-        Tab::Activity => (),
+        Tab::Activity | Tab::Output => (),
+        #[cfg(feature = "network")]
+        Tab::Network => (),
+    }
+    // First reserve the requested terminal, even if DNS is still pending.
+    if let Some(output) = state.output.as_mut() {
+        output.start(wake);
     }
     state.sync_focus();
 }
@@ -299,6 +306,7 @@ fn on_focus(state: &mut Window, active: bool, tx: &mut Tx) {
     if !active {
         state.block_repeat = true;
         state.activity.retire_selection();
+        state.tools.clear();
     }
     state.active = active;
     state.sync_focus();
@@ -309,84 +317,42 @@ fn on_focus(state: &mut Window, active: bool, tx: &mut Tx) {
     }
 }
 
-fn grid_size(rect: [f32; 4]) -> (u16, u16) {
-    // Rune reports logical points even when the drawable is at 2x scale.
-    (
-        ((rect[2] - 2. * PAD) / CW) as u16,
-        ((rect[3] - 2. * PAD) / CH) as u16,
-    )
-}
-
 fn view(state: &Window, cx: &mut Cx<Window>) -> El {
-    let body = match state.tab {
-        Tab::Terminal(_) => terminal(
-            state.last_terminal,
-            state.port().map(Shellport::screen),
-            &state.cache,
-        ),
-        Tab::Jobs => ui::inspector(&state.jobs),
-        Tab::Activity => ui::activity::view(state, cx.window_size().0),
-    };
-    col()
-        .w_full()
-        .h_full()
-        .fill(black())
-        // Reuse the whole strip, including its vector paths and labels,
-        // while the terminal is scrolling. A resize invalidates the memo.
-        .child(rune::memo(
+    let body = state.body(cx.window_size());
+    let mut root = col().w_full().h_full().fill(black()).instant_changes();
+    if state.tools.reviewing() {
+        root = root.child(ui::tools::review_bar(state, cx));
+    } else {
+        // The chrome changes much less frequently than the visible grids.
+        let flags = std::array::from_fn::<_, TERMINALS, _>(|i| {
+            ui::activity::flagged(state, Tab::Terminal(i))
+        });
+        root = root.child(rune::memo(
             "tab-bar",
             (
                 state.tab,
                 state.jobs.reader,
+                flags,
+                ui::activity::count(state),
+                [
+                    ui::activity::flagged(state, Tab::Output),
+                    ui::activity::flagged(state, Tab::Jobs),
+                    #[cfg(feature = "network")]
+                    ui::activity::flagged(state, Tab::Network),
+                ],
                 state.ports.each_ref().map(|p| {
                     p.as_ref()
                         .map(|port| (port.can_close(), port.tab_host(), port.tab_destination()))
                 }),
             ),
             || ui::tabs(state, cx),
-        ))
-        .child(body)
-}
-
-fn terminal(
-    index: usize,
-    screen: Option<shellport::ScreenReader<'_>>,
-    cache: &RefCell<Cache>,
-) -> El {
-    // Give each pane its own layout observation. At the same window
-    // size a newly selected terminal may still need a PTY resize.
-    let surface = el()
-        .key(if index == 0 {
-            "pane".into()
-        } else {
-            format!("pane-{}", index + 1)
-        })
-        .w_full()
-        .h(0.)
-        .grow(1.)
-        .shrink()
-        .px(PAD)
-        .py(PAD)
-        .fill(black());
-    let Some(screen) = screen else {
-        return surface;
-    };
-    let frame = screen.frame();
-    let rows = cache.borrow_mut().prepare(frame);
-    let mut terminal = grid(frame.cols, CW, CH, rows).color(white());
-    if let Some((x, y)) = frame.cursor {
-        terminal = terminal
-            .grid_caret(x, y)
-            .grid_caret_color(Color::srgb_u8(0, 255, 0));
+        ));
     }
-    surface
-        .on_layout_tx(|state: &mut Window, rect: [f32; 4], tx: &mut Tx| {
-            let (cols, rows) = grid_size(rect);
-            if !state.update(tx, |port| port.resize_handle().resize(cols, rows)) {
-                tx.live_only();
-            }
-        })
-        .child(terminal)
+    root = root.child(body);
+    if let Some(palette) = ui::tools::palette(state, cx.window_size()) {
+        root = root.child(palette);
+    }
+    root
 }
 
 fn keyboard(event: &KeyEvent) -> Option<InputKey> {
@@ -433,6 +399,9 @@ fn on_key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !state.active {
         return true;
     }
+    if ui::tools::key(state, event, tx) {
+        return true;
+    }
     let m = event.mods;
     // Ctrl-T transposes characters in a shell. Only Ctrl-Shift-T opens a
     // picker on Linux, where Rune maps Ctrl to the command modifier too.
@@ -472,6 +441,19 @@ fn on_key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
         if !tx.key_repeat() {
             ui::activity::key(state, event, tx);
         }
+        return true;
+    }
+    if state.tab == Tab::Output {
+        if event.is_command('c') || event.is_command('a') {
+            return false;
+        }
+        ui::output::key(state, event, tx);
+        return true;
+    }
+    #[cfg(feature = "network")]
+    if state.tab == Tab::Network {
+        // Selecting a service or pressing Enter cannot approve its request.
+        ui::network::key(event, tx);
         return true;
     }
     // Rune owns editing, selection, and paste in the local inspector.
@@ -570,6 +552,9 @@ fn main() -> anyhow::Result<()> {
             Tab::Terminal(_) => window.port().is_some_and(Shellport::ready_to_capture),
             Tab::Jobs => window.jobs.ready(),
             Tab::Activity => true,
+            Tab::Output => window.output.as_ref().is_some_and(ui::output::Panel::ready),
+            #[cfg(feature = "network")]
+            Tab::Network => true,
         }
     })
     .run();
@@ -581,6 +566,12 @@ mod tests {
     use super::*;
     use clap::Parser;
     use rune::{Env, Runtime};
+    use shellport::{Frame, Row};
+    use std::{rc::Rc, sync::Arc};
+
+    fn grid_size(rect: [f32; 4]) -> (u16, u16) {
+        Metrics::default().grid_size(rect)
+    }
 
     fn window(args: &[&str]) -> Runtime<Window> {
         let state = Window::new(Args::parse_from(args));
@@ -846,6 +837,302 @@ mod tests {
             .any(|e| e.text.as_deref() == Some(text))
     }
 
+    fn picker() -> Runtime<Window> {
+        let mut rt = window(&["shellport", "--tailscale", "/nonexistent"]);
+        setup(&mut rt.state, Arc::new(|| {}));
+        rt.invalidate();
+        rt.frame(0.);
+        rt
+    }
+
+    fn shortcut(rt: &mut Runtime<Window>, key: char) {
+        let mut mods = rune::Mods::CMD;
+        if !cfg!(target_os = "macos") {
+            mods.ctrl = true;
+            mods.shift = true;
+        }
+        rt.key(KeyEvent {
+            key: Key::Command(key),
+            mods,
+        });
+        rt.frame(1. / 60.);
+    }
+
+    fn can_edit(rt: &mut Runtime<Window>, index: usize) -> bool {
+        rt.state.ports[index]
+            .as_mut()
+            .unwrap()
+            .key(InputKey::Text("l".into()), true, false, false)
+    }
+
+    #[test]
+    fn split_tracks_one_focus_and_two_independent_rectangles() {
+        let mut rt = picker();
+        shortcut(&mut rt, 'd');
+        assert_eq!(rt.state.tab, Tab::Terminal(1));
+        assert!(!can_edit(&mut rt, 0));
+        assert!(can_edit(&mut rt, 1));
+        let left = rt.presented("pane").unwrap().0;
+        let right = rt.presented("pane-2").unwrap().0;
+        assert!(left[2] > 400. && left[0] + left[2] < right[0]);
+        let (x, y) = rt.find("divider").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 75., y);
+        rt.pointer_up(x + 75., y);
+        rt.frame(1. / 60.);
+        assert!(rt.presented("pane").unwrap().0[2] > left[2]);
+        shortcut(&mut rt, ']');
+        assert_eq!(rt.state.tab, Tab::Terminal(0));
+        assert!(!can_edit(&mut rt, 1));
+        assert!(can_edit(&mut rt, 0));
+        click(&mut rt, "Jobs");
+        assert!(rt.find("divider").is_none());
+        command(&mut rt, '1');
+        click(&mut rt, "expand-1");
+        assert!(rt.state.split.is_none());
+        assert!(rt.state.ports[1].is_some());
+        assert_eq!(rt.presented("pane").unwrap().0[2], 1096.);
+    }
+
+    #[test]
+    fn split_menu_uses_the_pane_number_even_when_jobs_owns_shortcut_two() {
+        let mut rt = picker();
+        shortcut(&mut rt, 'd');
+        assert!(shows(&rt, "Terminal 2"));
+        command(&mut rt, '1');
+        click(&mut rt, "expand-1");
+        shortcut(&mut rt, 'k');
+        press(&mut rt, Key::Text("split with terminal".into()));
+        assert!(shows(&rt, "Terminal 2"));
+        assert!(!shows(&rt, "Tab 3"));
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.visible_split().unwrap().panes,
+            [Tab::Terminal(0), Tab::Terminal(1)]
+        );
+        command(&mut rt, '3');
+        assert_eq!(rt.state.tab, Tab::Terminal(1));
+    }
+
+    #[test]
+    fn menu_filters_local_actions_and_blur_discards_the_query() {
+        let mut rt = picker();
+        click(&mut rt, "actions");
+        assert!(rt.find("palette").is_some());
+        assert!(!can_edit(&mut rt, 0));
+        press(&mut rt, Key::Text("split below".into()));
+        assert!(shows(&rt, "Split below"));
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.visible_split().unwrap().stacked);
+        assert!(rt.presented("pane").unwrap().0[1] < rt.presented("pane-2").unwrap().0[1]);
+        shortcut(&mut rt, 'k');
+        press(&mut rt, Key::Text("new terminal".into()));
+        rt.window_focus(false);
+        rt.window_focus(true);
+        rt.frame(0.);
+        assert!(!rt.state.tools.modal());
+        assert!(rt.state.ports[2].is_none());
+    }
+
+    #[test]
+    fn review_blocks_input_and_zoom_recomputes_geometry_in_place() {
+        let mut rt = picker();
+        let rect = rt.presented("pane").unwrap().0;
+        shortcut(&mut rt, 'f');
+        assert!(rt.state.tools.reviewing());
+        press(&mut rt, Key::Text("shellport".into()));
+        assert!(!can_edit(&mut rt, 0));
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.tools.modal());
+        assert!(can_edit(&mut rt, 0));
+        shortcut(&mut rt, '=');
+        assert_eq!(rt.presented("pane").unwrap().0, rect);
+        assert_eq!(rt.state.metrics.grid_size(rect), (108, 34));
+        let (x, y) = rt.find("pane").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 60., y);
+        rt.pointer_up(x + 60., y);
+        rt.frame(0.);
+        assert!(rt.state.tools.reviewing());
+        assert!(!rt.state.ports[0].as_mut().unwrap().key(
+            InputKey::Text("x".into()),
+            false,
+            false,
+            false
+        ));
+        click(&mut rt, "review-Done");
+        assert!(rt.state.ports[0].as_mut().unwrap().key(
+            InputKey::Text("x".into()),
+            false,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn standalone_output_never_gains_tabs_or_actions() {
+        let mut rt = window(&[
+            "shellport",
+            "-i",
+            "observer",
+            "--observe",
+            &"03".repeat(16),
+            "local",
+        ]);
+        for c in ['k', 'd', 't', '1', '2', '0', 'f'] {
+            shortcut(&mut rt, c);
+        }
+        command(&mut rt, '1');
+        assert_eq!(rt.state.tab, Tab::Output);
+        assert!(rt.state.ports.iter().all(Option::is_none));
+        for key in [
+            "actions", "new-tab", "Terminal", "Activity", "Jobs", "divider",
+        ] {
+            assert!(rt.find(key).is_none());
+        }
+        assert!(rt.find("Stdout").is_some());
+        assert!(rt.find("Stderr").is_some());
+    }
+
+    #[cfg(feature = "network")]
+    fn network_window(paired: bool) -> Runtime<Window> {
+        let mut args = vec!["shellport"];
+        if paired {
+            args.push("localhost:51821");
+        }
+        args.extend([
+            "--network",
+            "alice@127.0.0.1:51822",
+            "--network-dir",
+            "/nonexistent/network",
+            "--network-identity",
+            "/nonexistent/key",
+            "--name",
+            "preview",
+            "-L",
+            "127.0.0.1:0:127.0.0.1:3000",
+        ]);
+        // Give button callbacks a wake handle. Skip setup to avoid
+        // launching the adjacent terminal in this layout test.
+        let mut rt = window(&args);
+        rt.state.wake = Some(Arc::new(|| {}));
+        rt
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn standalone_service_requires_a_click_and_has_no_login_surface() {
+        let mut rt = network_window(false);
+        assert!(shows(&rt, "alice@127.0.0.1:51822"));
+        assert!(shows(&rt, "127.0.0.1:3000"));
+        for key in ['t', 'd', 'k'] {
+            shortcut(&mut rt, key);
+        }
+        for key in ['0', '1', '2'] {
+            command(&mut rt, key);
+        }
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.tab, Tab::Network);
+        assert!(rt.state.ports.iter().all(Option::is_none));
+        for key in [
+            "Terminal", "Jobs", "Activity", "new-tab", "actions", "palette",
+        ] {
+            assert!(rt.find(key).is_none());
+        }
+        assert_eq!(rt.state.network.as_ref().unwrap().description(), "Review");
+        click(&mut rt, "30 s");
+        assert_eq!(rt.state.network.as_ref().unwrap().description(), "Review");
+        click(&mut rt, "Listen here");
+        assert_ne!(rt.state.network.as_ref().unwrap().description(), "Review");
+        assert!(shows(&rt, "30 seconds"));
+        assert!(rt.find("90 s").is_none());
+        assert!(rt.find("Decline").is_none());
+        assert!(rt.find("Listen here").is_none());
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn declining_retires_the_offer_across_tab_changes() {
+        let mut rt = network_window(true);
+        click(&mut rt, "Network");
+        click(&mut rt, "30 s");
+        click(&mut rt, "90 s");
+        click(&mut rt, "Decline");
+        command(&mut rt, '0');
+        click(&mut rt, "activity-network");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.tab, Tab::Network);
+        assert_eq!(rt.state.network.as_ref().unwrap().description(), "Declined");
+        assert!(shows(&rt, "No service was started."));
+        for key in ["Listen here", "Decline", "30 s", "90 s", "Stop"] {
+            assert!(rt.find(key).is_none());
+        }
+        assert!(rt.state.args.clone().take_network().is_none());
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn short_offer_exposes_only_the_exact_operation_and_ceiling() {
+        let mut rt = window(&[
+            "shellport",
+            "--network",
+            "alice@127.0.0.1:51822",
+            "--network-dir",
+            "/nonexistent/network",
+            "--network-identity",
+            "/nonexistent/key",
+            "--name",
+            "report",
+            "--download",
+            "/tmp/report",
+            "--bytes",
+            "42",
+            "--lease-seconds",
+            "12",
+        ]);
+        assert!(shows(&rt, "12 seconds"));
+        assert!(shows(&rt, "/tmp/report"));
+        assert!(rt.find("Save file").is_some());
+        for key in [
+            "30 s",
+            "Send file",
+            "Listen here",
+            "Listen on peer",
+            "Start",
+        ] {
+            assert!(rt.find(key).is_none());
+        }
+        click(&mut rt, "Decline");
+        assert!(rt.find("Save file").is_none());
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn focus_and_navigation_cannot_start_a_service() {
+        let mut rt = network_window(true);
+        assert_eq!(rt.state.tab, Tab::Terminal(0));
+        click(&mut rt, "Listen here");
+        assert_eq!(rt.state.tab, Tab::Network);
+        assert_eq!(rt.state.network.as_ref().unwrap().description(), "Review");
+        command(&mut rt, '0');
+        click(&mut rt, "activity-network");
+        assert_eq!(rt.state.tab, Tab::Network);
+        shortcut(&mut rt, 'k');
+        press(&mut rt, Key::Text("show network".into()));
+        press(&mut rt, Key::Enter);
+        let (x, y) = rt.find("Listen here").unwrap();
+        rt.pointer_down(x, y);
+        shortcut(&mut rt, 'k');
+        press(&mut rt, Key::Escape);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        rt.window_focus(false);
+        click(&mut rt, "Listen here");
+        rt.window_focus(true);
+        rt.frame(0.);
+        assert_eq!(rt.state.network.as_ref().unwrap().description(), "Review");
+    }
+
     #[test]
     fn activity_does_not_mix_demo_data_with_local_panes() {
         let mut rt = window(&["shellport"]);
@@ -978,13 +1265,13 @@ mod tests {
             rows: vec![row("one"), row("two"), row("end")],
             cursor: None,
         };
-        let original = cache.prepare(&frame);
+        let original = cache.prepare(&frame, 15., 19., None);
         frame.cursor = Some((1, 0));
-        let same = cache.prepare(&frame);
+        let same = cache.prepare(&frame, 15., 19., None);
         assert!(same.iter().zip(&original).all(|(x, y)| Rc::ptr_eq(x, y)));
         frame.rows.rotate_left(1);
         frame.rows[2] = row("new");
-        let moved = cache.prepare(&frame);
+        let moved = cache.prepare(&frame, 15., 19., None);
         assert!(Rc::ptr_eq(&original[1], &moved[0]));
         assert!(Rc::ptr_eq(&original[2], &moved[1]));
         assert!(!Rc::ptr_eq(&original[0], &moved[2]));

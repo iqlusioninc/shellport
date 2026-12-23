@@ -161,12 +161,12 @@ pub(super) fn label(name: &str) -> Option<&str> {
 // Keep peer labels distinct from navigation controls, including
 // the single-digit labels used when the window becomes narrow.
 fn local_tab(name: &str) -> bool {
-    name.eq_ignore_ascii_case("activity")
-        || name.eq_ignore_ascii_case("jobs")
-        || name
-            .split_ascii_whitespace()
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("terminal"))
+    let first = name.split_ascii_whitespace().next().unwrap_or_default();
+    [
+        "Activity", "Jobs", "Terminal", "Output", "Actions", "O", "Network", "N",
+    ]
+    .iter()
+    .any(|word| first.eq_ignore_ascii_case(word))
         || matches!(name.as_bytes(), [b'0'..=b'9'])
 }
 
@@ -300,6 +300,11 @@ mod tests {
             "localhost.tail.ts.net",
             "Jobs",
             "Activity.tail.ts.net",
+            "Output.tail.ts.net",
+            "Network.tail.ts.net",
+            "n",
+            "O",
+            "Actions",
             "aCTiviTy",
             "0",
             "Terminal",
@@ -321,7 +326,9 @@ mod tests {
 
     #[test]
     fn explicit_hosts_do_not_impersonate_local_navigation() {
-        for host in ["Activity", "0", "Jobs", "Terminal"] {
+        for host in [
+            "Activity", "0", "Jobs", "Terminal", "output", "o", "Actions", "Network", "N",
+        ] {
             assert_eq!(tab_host(host, &[]), Some(format!("Host {host}")));
         }
         assert_eq!(
