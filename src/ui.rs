@@ -3,6 +3,10 @@
 
 use super::{Tab, Window};
 pub(super) mod activity;
+#[cfg(feature = "network")]
+pub(super) mod network;
+pub(super) mod output;
+pub(super) mod tools;
 use rune::{
     Color, Cursor, El, Path, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row, text,
     text_input,
@@ -16,11 +20,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) const BAR: f32 = 36.;
 const RAIL: u8 = 32;
 
-fn gray(v: u8) -> Color {
+pub(super) fn gray(v: u8) -> Color {
     Color::srgb_u8(v, v, v)
 }
 
-fn label(s: impl Into<String>, size: f32, weight: f32, light: u8) -> El {
+pub(super) fn label(s: impl Into<String>, size: f32, weight: f32, light: u8) -> El {
     let content: String = s.into();
     text(content)
         .font(TextStyle::new(size, weight))
@@ -63,6 +67,9 @@ fn tab(state: &Window, id: Tab, width: f32) -> El {
         Tab::Terminal(n) => format!("Terminal {}", n + 1),
         Tab::Jobs => "Jobs".to_owned(),
         Tab::Activity => "Activity".to_owned(),
+        Tab::Output => "Output".to_owned(),
+        #[cfg(feature = "network")]
+        Tab::Network => "Network".to_owned(),
     };
     let host = match id {
         Tab::Terminal(n) => state.ports[n].as_ref().and_then(|port| {
@@ -81,13 +88,20 @@ fn tab(state: &Window, id: Tab, width: f32) -> El {
                 Some(name)
             }
         }),
-        Tab::Jobs | Tab::Activity => None,
+        _ => None,
     };
     let name = host.unwrap_or(&key);
     // Narrow tabs lose their shortcut hint first, then collapse to the
     // shortcut number. Neither the close button nor the title may wrap.
     let title = if width < 84. || (host.is_none() && width < 144.) {
-        id.shortcut().to_string()
+        match id {
+            Tab::Output => "O".into(),
+            #[cfg(feature = "network")]
+            Tab::Network => "N".into(),
+            _ => id.shortcut().to_string(),
+        }
+    } else if id == Tab::Activity && activity::count(state) > 0 {
+        format!("Activity  {}", activity::count(state))
     } else {
         name.to_owned()
     };
@@ -141,7 +155,7 @@ fn tab(state: &Window, id: Tab, width: f32) -> El {
         );
     }
     let mut right = el().key("trailing").size(side, 24.).pr(8.).center();
-    if width >= 204. {
+    if width >= 204. && id.shortcut() < 10 {
         let modifier = if cfg!(target_os = "macos") {
             "Cmd"
         } else {
@@ -160,6 +174,14 @@ fn tab(state: &Window, id: Tab, width: f32) -> El {
         // Preserve a close target on the focused tab even when only
         // numeric labels fit across the rest of the strip.
         item = item.w(46.).child(left.w(32.)).pr(12.);
+    }
+    if activity::flagged(state, id) {
+        item = item.child(
+            el().size(6., 6.)
+                .radius(3.)
+                .label("Needs attention")
+                .fill(Color::srgb_u8(246, 183, 89)),
+        );
     }
     item = item.child(
         el().key("title")
@@ -195,23 +217,32 @@ pub(super) fn tabs(state: &Window, cx: &mut rune::Cx<Window>) -> El {
         .items_center()
         .fill(gray(RAIL));
     let available = cx.window_size().0 - left - right;
-    if state.jobs.reader {
+    if !state.args.permits_terminal() {
+        let (name, detail) = match state.tab {
+            Tab::Output => ("Output", "Read only"),
+            #[cfg(feature = "network")]
+            Tab::Network => ("Network", "Single service"),
+            _ => ("Jobs", "Status reader"),
+        };
         bar = bar
             .fill(gray(0))
             .pl(left.max(16.))
             .pr(right.max(16.))
-            .child(label("Jobs", 13., 550., 255).key("Jobs"));
+            .child(label(name, 13., 550., 255).key(name));
         if available > 176. {
             bar = bar
                 .child(el().grow(1.))
-                .child(label("Status reader", 12., 450., 175));
+                .child(label(detail, 12., 450., 175));
         }
         return bar;
     }
 
     const ADD: f32 = 44.;
-    let count = 3 + state.ports[1..].iter().flatten().count();
-    let room = (available - ADD) / count as f32;
+    let count = 3 + state.ports[1..].iter().flatten().count() + usize::from(state.output.is_some());
+    #[cfg(feature = "network")]
+    let count = count + usize::from(state.network.is_some());
+    let actions = if available >= 704. { 68. } else { 0. };
+    let room = (available - ADD - actions) / count as f32;
     let mut strip = row()
         .w(0.)
         .grow(1.)
@@ -220,6 +251,13 @@ pub(super) fn tabs(state: &Window, cx: &mut rune::Cx<Window>) -> El {
         .child(tab(state, Tab::Terminal(0), room))
         .child(tab(state, Tab::Jobs, room))
         .child(tab(state, Tab::Activity, room));
+    if state.output.is_some() {
+        strip = strip.child(tab(state, Tab::Output, room));
+    }
+    #[cfg(feature = "network")]
+    if state.network.is_some() {
+        strip = strip.child(tab(state, Tab::Network, room));
+    }
     for (i, port) in state.ports.iter().enumerate().skip(1) {
         if port.is_some() {
             strip = strip.child(tab(state, Tab::Terminal(i), room));
@@ -231,7 +269,7 @@ pub(super) fn tabs(state: &Window, cx: &mut rune::Cx<Window>) -> El {
         .label("New terminal tab")
         .size(ADD, BAR)
         .center();
-    if count <= super::TERMINALS + 1 {
+    if state.ports[1..].iter().any(Option::is_none) {
         add = add
             .cursor(Cursor::Pointer)
             .hover(gray(58))
@@ -240,7 +278,21 @@ pub(super) fn tabs(state: &Window, cx: &mut rune::Cx<Window>) -> El {
     } else {
         add = add.disabled(true).child(label("+", 21., 400., 107));
     }
-    bar.child(strip).child(add)
+    bar = bar.child(strip);
+    if actions > 0. {
+        bar = bar.child(
+            el().key("actions")
+                .role("button")
+                .label("Actions and tabs")
+                .size(actions, BAR)
+                .center()
+                .hover(gray(58))
+                .cursor(Cursor::Pointer)
+                .on_press(tools::open)
+                .child(label("Actions", 12., 500., 207)),
+        );
+    }
+    bar.child(add)
 }
 
 enum View {
@@ -361,13 +413,14 @@ impl Window {
 }
 
 fn button(
-    title: &'static str,
+    title: impl Into<String>,
     primary: bool,
     press: impl Fn(&mut Window, &mut Tx) + 'static,
 ) -> El {
-    el().key(title)
+    let title = title.into();
+    el().key(title.clone())
         .role("button")
-        .label(title)
+        .label(title.clone())
         .cursor(Cursor::Pointer)
         .h(32.)
         .px(15.)

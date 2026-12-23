@@ -9,21 +9,14 @@ use crate::{
     session,
 };
 use anyhow::{Context, Result, bail, ensure};
+use shellguard::tokio::Cancellation;
 use shellguard_client::{activity::Activity, login::Admission};
 use shellguard_protocol::{
     LoginReply, SessionRequest,
     jobs::{JobRef, OperationId, Request, State, Summary, Termination},
     pipe::Exit,
 };
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
-};
+use std::{net::SocketAddr, sync::mpsc, thread};
 
 /// Keep the reader on its own signed request path even after a denial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +69,7 @@ impl Snapshot {
                 bail!("No submission seen yet. A delayed request can still arrive.")
             }
             Answer::Follow(_) => bail!("A lookup needs a separate inspection"),
+            Answer::Gap(_) => bail!("Unexpected observer reply to a metadata query"),
         }
     }
 }
@@ -220,13 +214,14 @@ impl Snapshot {
 /// One outstanding request. Dropping it retires its mailbox as well as
 /// cancelling the exchange, so late completions cannot retarget the view.
 pub struct Inspection {
-    stop: Arc<AtomicBool>,
+    stop: Cancellation,
+    routes: crate::routes::Routes,
     result: mpsc::Receiver<Result<Snapshot>>,
 }
 
 impl Drop for Inspection {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.routes.cancel(&self.stop);
     }
 }
 
@@ -347,21 +342,27 @@ impl Target {
         let mut opts = self.options.clone();
         let host = self.host.clone();
         let port = self.port;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Cancellation::default();
         let cancelled = stop.clone();
         let (tx, result) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("job-inspect".into())
             .spawn(move || {
                 let answer = args::resolve(&host, port, &mut opts).and_then(|addr| {
-                    let _route = routes.inspection(addr)?;
-                    inspect(opts, addr, permit, || cancelled.load(Ordering::Acquire))
+                    session::drive(async {
+                        let _route = routes.jobs(addr, &cancelled).await?;
+                        inspect(opts, addr, permit, &cancelled).await
+                    })
                 });
                 if tx.send(answer).is_ok() {
                     wake();
                 }
             })?;
-        Ok(Inspection { stop, result })
+        Ok(Inspection {
+            stop,
+            result,
+            routes: self.routes.clone(),
+        })
     }
 }
 impl Inspection {
@@ -377,20 +378,23 @@ impl Inspection {
     }
 }
 
-fn inspect(
+async fn inspect(
     opts: session::Options,
     addr: SocketAddr,
     mut permit: Permit,
-    cancelled: impl Fn() -> bool,
+    stop: &Cancellation,
 ) -> Result<Snapshot> {
-    let (mut link, signer) = session::connect(opts, addr, &cancelled)?.context("Cancelled")?;
+    let (mut link, signer) = session::connect(opts, addr, stop).await?;
     loop {
-        let admission = session::authenticate(&mut link, &signer, (0, 0), &permit, &cancelled)?
-            .context("Cancelled")?;
+        let admission = link
+            .control(permit.request(), stop, |binding, nonce, op| {
+                signer.sign(&permit, binding, nonce, op, stop.is_cancelled())
+            })
+            .await?;
         match admission {
             Admission::Jobs { reply, .. } => {
                 match permit
-                    .answer(reply, cancelled())
+                    .answer(reply, stop.is_cancelled())
                     .context("Unexpected or cancelled job reply")?
                 {
                     // A lookup supplies a name only. Sign the newly

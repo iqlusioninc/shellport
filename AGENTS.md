@@ -1,15 +1,46 @@
 # Shellport
 
+Read [DESIGN.md](DESIGN.md) before changing the user interface or adding
+a way to act on a local or remote resource. Keep its examples and screenshots
+in sync with the controls. Document the requesting component, the object
+the user chooses, the handle it receives, and how the grant ends.
+
 Build a fast native terminal that can attach to a ShellGuard shell in one
 step. Start with macOS on Apple Silicon. Keep the session and screen code
 portable and exercise it on Linux. The smallest useful product is one
 responsive remote pane, white text on black, and a solid green block cursor.
 Keep idle windows quiet. Everything else should earn its way onto the screen.
 
+## Delegation
+
+**Shellport mediates delegation. ShellGuard enforces the resulting authority.**
+
+- The powerbox is the trusted UI where the user chooses who may do what,
+  to which object, and for how long. Bind the choice to the reviewed peer,
+  account, credential, operation, and limits. Give the recipient only the
+  handle needed for that task. A label, job reference, or preview grants
+  nothing. Changing the target requires a new choice.
+- Check the exact request at each signature and match the reply to that
+  request before showing data or authorizing the next step. A reader
+  denied access to a job stays a reader. Never retry with owner authority.
+  Retire the old handle and its pending replies when the grant ends.
+- ShellGuard must independently authorize each remote effect against the
+  authenticated peer, credential, current binding, and applicable policy,
+  including expiry and revocation. A client can skip our UI. Test that
+  the server still enforces the same remote limits. For example, a
+  monitor can receive a status handle for one job. If its credential
+  belongs to the owner, that narrowing holds inside Shellport. For a
+  server-enforced restriction, use a dedicated reader credential.
+- Name the enforcement point for every promise. Shellport must enforce
+  local choices such as which file to open or which pane receives input.
+  Only claim a remote restriction when the protocol conveys it and
+  ShellGuard checks it. Closing a view alone proves no remote revocation.
+
 ## Boundaries
 
-- Use Rust and Rune. Keep the Rune window, event translation, and retained
-  grid in `src/main.rs`, and the local tabs and inspector in `src/ui.rs`.
+- Use Rust and Rune. Keep window events in `src/main.rs`, split geometry
+  in `src/workspace.rs`, and retained grid painting in `src/paint.rs`.
+  Keep local tools, tabs, and inspections in the UI modules.
   Keep the pane controller, session, key encoding,
   validation, and row model independent of the window. The core must run
   headlessly with `--no-default-features`.
@@ -25,7 +56,10 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   `shellguard-client` and `shellguard-protocol`. Track
   [V0.1](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md).
   Propose reusable changes upstream.
-  In particular, move the shared repaint validator upstream when possible.
+  Use the ShellGuard Tokio drivers and their shared repaint validator.
+  Wait for readiness, cancellation, or the earliest deadline. Run again
+  immediately while buffered work can progress. Avoid periodic wakeups
+  just to check whether something changed.
 - Tailscale supplies candidate addresses through `tailscale status --json`.
   Never infer ShellGuard enrollment, a server key, an account, or login
   authority from a display name, tailnet membership, or online status.
@@ -45,6 +79,26 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   to a single-job summary. Never infer authority from a reference or role
   label. No automatic polling, collection, or fallback to owner requests.
   Keep the sample submission in the demo fixture.
+- Treat Output as a distinct job observer. Launch it for one job with
+  its own key, certificate, listener reservation, and stream cursors.
+  Accept a gap only from the current view and require an explicit choice
+  to skip it. Never interpret log bytes as terminal input or actions.
+  Seeing EOF does not establish success. Keep step history in the demo
+  until a real workflow protocol can supply it.
+- Keep split layout local. Reuse tabs and resize each visible PTY. The
+  picker starts a new connection only on an explicit choice. Use the
+  network inside the tunnel for future independent connections. Please
+  do not reinvent SSH channels in the UI or add a second stream protocol.
+- Keep Network opt-in. The window owns the [powerbox](DESIGN.md#the-powerbox).
+  Use concrete verbs for one service with its own pairing and unprivileged
+  worker. Show both endpoints or the file and byte count, account, credential
+  paths, and lease. Let the user shorten the lease or decline. Never turn
+  a display copy, peer hint, focus change, or navigation into a grant.
+  Use the pinned ShellGuard adapter for private TCP and file publication.
+  Preserve unknown outcomes and never automatically repeat a transfer.
+- Keep Actions a finite local menu. Never evaluate filter text, a host
+  label, or an attention hint as a command. Selecting an alert navigates
+  locally. Dismissing it answers nothing on the wire.
 - Change local authorization in [policy](policy/README.md). Keep the
   generated Rust and bytecode reproducible. Check the independent Kani
   assertions at the point of use, including denials with owner credentials.
@@ -75,7 +129,7 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
    candidate, but full equality decides reuse. Treat the cursor separately.
    A text edit should reshape only the changed lines. Cursor motion alone
    should reshape none. Draw the cursor only when visible.
-4. Use one Rune grid. Return the same `Rc<GridRow>` for unchanged rows,
+4. Use one Rune grid per visible terminal. Return the same `Rc<GridRow>` for unchanged rows,
    including after a scroll. Keep the caret separate from the text. Reserve
    the right cell widths for wide and combining text. Keep text, overlay,
    selection, and chrome damage distinct. Invalidate dependent caches when
@@ -95,10 +149,10 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   history, resize, and child lifetime. A ShellGuard repaint describes the
   current viewport. It cannot reconstruct lines that scrolled away between
   updates. Expose that limit instead of synthesizing missing history.
-- Add selection, clipboard copy, full IME composition, accessibility,
+- Add full IME composition, accessibility,
   configurable colors and fonts, native full screen, and preferences in
   stages. Keep a plain fast path for ASCII and prove fallback alignment with
-  `A界é🙂B`. Preserve the simple monochrome default. Measure any custom
+  `A界é🙂B`. Keep white on black for unstyled cells. Measure any custom
   Metal atlas experiment against the same recorded inputs.
 - Borrow the workspace and automation ideas from
   [Rex](https://www.superlogical.com/rex/docs/what-is-rex). Give workspaces,

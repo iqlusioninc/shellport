@@ -2,7 +2,10 @@
 //! tab index can navigate to a shell. A workflow row opens its own history.
 //! The sample board has no network access or terminal handles.
 
+mod inbox;
+
 use super::{Tab, View, Window, code, gray, label, rule};
+pub(crate) use inbox::{count, flagged, refresh};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use shellguard_client::{
     activity::Activity,
@@ -91,11 +94,13 @@ fn phase(state: Phase) -> (&'static str, Tone) {
 }
 
 const FILTERS: [&str; 5] = ["All", "Interactive", "Jobs", "Workflows", "Needs attention"];
+const ATTENTION: usize = 4;
 
-/// The view owns only the filter and selection. Each sample run has its
-/// own bounded log store, independent of the current selection.
+/// Live tabs contribute display facts and local dismissals. Each sample
+/// run has its own bounded log store, independent of the selection.
 pub(crate) struct Board {
     demo: Vec<Run>,
+    notices: Vec<inbox::Notice>,
     filter: usize,
     selection: Option<Open>,
     // A tab slot can be reused after leaving Activity. An old pointer
@@ -108,6 +113,7 @@ impl Board {
     pub(crate) fn new(demo: bool) -> Self {
         Self {
             demo: if demo { examples() } else { Vec::new() },
+            notices: Vec::new(),
             filter: 0,
             selection: None,
             visit: Rc::default(),
@@ -129,6 +135,18 @@ impl Board {
         self.retire_selection();
         tx.scroll_to_y("activity-view", 0.);
         tx.instant();
+    }
+}
+
+pub(crate) fn open_inbox(window: &mut Window, tx: &mut Tx) {
+    if !window.active {
+        return;
+    }
+    window.select(Tab::Activity, tx);
+    if window.tab == Tab::Activity {
+        refresh(window);
+        window.activity.close_detail();
+        window.activity.set_filter(ATTENTION, tx);
     }
 }
 
@@ -179,6 +197,9 @@ impl<'a> Item<'a> {
     // follows the actual tab, never the current ordinal in the list.
     fn key(&self, index: usize) -> String {
         match self.open {
+            Some(Open::Pane(Tab::Output)) => "activity-output".into(),
+            #[cfg(feature = "network")]
+            Some(Open::Pane(Tab::Network)) => "activity-network".into(),
             Some(Open::Pane(tab)) => format!("activity-tab-{}", tab.shortcut()),
             _ => format!("item-{index}"),
         }
@@ -187,9 +208,9 @@ impl<'a> Item<'a> {
     fn visible(&self, filter: usize) -> bool {
         match filter {
             1 => matches!(self.kind, "Interactive" | "PTY hint"),
-            2 => self.kind == "Job",
+            2 => matches!(self.kind, "Job" | "Read-only output"),
             3 => self.run.is_some(),
-            4 => self.attention,
+            ATTENTION => self.attention,
             _ => true,
         }
     }
@@ -269,6 +290,50 @@ fn rows(window: &Window) -> Vec<Item<'_>> {
         let name = format!("{:.8}   {clock}", snapshot.job.to_string());
         items.push(Item::live(host, name, snapshot.activity(), Tab::Jobs));
     }
+    if let Some(panel) = &window.output {
+        items.push(Item {
+            host: panel.host(),
+            name: format!("{:.8}", panel.reference()),
+            kind: "Read-only output",
+            run: None,
+            percent: None,
+            state: (
+                panel.description(),
+                if panel.attention() {
+                    Tone::Amber
+                } else {
+                    Tone::Quiet
+                },
+            ),
+            attention: panel.attention(),
+            open: Some(Open::Pane(Tab::Output)),
+        });
+    }
+    #[cfg(feature = "network")]
+    if let Some(panel) = &window.network {
+        items.push(Item {
+            host: panel.host(),
+            name: panel.name().into(),
+            kind: "Network",
+            run: None,
+            percent: None,
+            state: (
+                panel.description(),
+                if panel.attention() {
+                    Tone::Amber
+                } else {
+                    Tone::Quiet
+                },
+            ),
+            attention: panel.attention(),
+            open: Some(Open::Pane(Tab::Network)),
+        });
+    }
+    for item in &mut items {
+        if let Some(Open::Pane(tab)) = item.open {
+            item.attention &= flagged(window, tab);
+        }
+    }
     items
 }
 
@@ -333,8 +398,13 @@ fn progress(item: &Item<'_>, width: f32) -> El {
     cell
 }
 
+// A split can still show Activity while another surface owns the keyboard.
+fn focused(window: &Window) -> bool {
+    window.active && window.tab == Tab::Activity && !window.tools.modal()
+}
+
 fn action(window: &mut Window, open: Open, tx: &mut Tx) {
-    if !window.active || window.tab != Tab::Activity {
+    if !focused(window) {
         return;
     }
     tx.instant();
@@ -347,7 +417,71 @@ fn action(window: &mut Window, open: Open, tx: &mut Tx) {
     }
 }
 
+// Keep the two hit targets separate. Dismissing a PTY hint must never
+// type a response, select the source, or acknowledge a remote request.
+fn inbox_row(tab: Tab, item: &Item<'_>, board: &Board, width: f32) -> El {
+    let key = item.key(0);
+    let button = |title: &'static str, perform: fn(&mut Window, Tab, &mut Tx)| {
+        let visit = board.visit.clone();
+        super::button(title, false, move |w, tx| {
+            if !focused(w) || w.activity.detail.is_some() {
+                return;
+            }
+            // The worker may have replaced a hint after the last frame.
+            refresh(w);
+            if Rc::ptr_eq(&visit, &w.activity.visit) && flagged(w, tab) {
+                perform(w, tab, tx);
+            }
+        })
+        .key(format!("{key}-{title}"))
+    };
+    let (state, tone) = item.state;
+    let details = col()
+        .gap(5.)
+        .child(
+            row()
+                .items_center()
+                .gap(8.)
+                .child(dot(tone))
+                .child(label(state, 15., 550., 245).truncate_middle()),
+        )
+        .child(
+            label(
+                format!("{}   {}   {}", item.kind, item.host, item.name),
+                13.,
+                450.,
+                187,
+            )
+            .truncate_middle(),
+        );
+    let controls = row()
+        .gap(8.)
+        .child(button("Jump", |w, target, tx| {
+            action(w, Open::Pane(target), tx)
+        }))
+        .child(button("Dismiss", |w, target, _| w.activity.dismiss(target)));
+    let selected = board.selection == Some(Open::Pane(tab));
+    let line = if width >= 456. {
+        row()
+            .items_center()
+            .child(details.w(0.).grow(1.).pr(10.))
+            .child(controls)
+    } else {
+        col().gap(10.).child(details.w_full()).child(controls)
+    };
+    line.key(key)
+        .w_full()
+        .px(12.)
+        .py(14.)
+        .fill(gray(if selected { 38 } else { 0 }))
+}
+
 fn item_row(index: usize, item: &Item<'_>, available: f32, board: &Board) -> El {
+    if board.filter == ATTENTION
+        && let Some(Open::Pane(tab)) = item.open
+    {
+        return inbox_row(tab, item, board, available);
+    }
     let selection = board.selection;
     let (state, tone) = item.state;
     let position = if let Some(run) = item.run {
@@ -436,9 +570,14 @@ fn item_row(index: usize, item: &Item<'_>, available: f32, board: &Board) -> El 
 fn overview(window: &Window, width: f32) -> El {
     let items = rows(window);
     let filter = window.activity.filter;
+    let mut filters = col().w_full().gap(4.);
     let mut controls = row().w_full().gap(4.).items_center();
     for (i, name) in FILTERS.iter().enumerate() {
-        let title = if i == 4 {
+        if width < 450. && i == 3 {
+            filters = filters.child(controls);
+            controls = row().w_full().gap(4.).items_center();
+        }
+        let title = if i == ATTENTION {
             format!(
                 "{name}  {}",
                 items.iter().filter(|item| item.visible(i)).count()
@@ -460,7 +599,9 @@ fn overview(window: &Window, width: f32) -> El {
             .hover(gray(36))
             .cursor(Cursor::Pointer)
             .on_press(move |w: &mut Window, tx: &mut Tx| {
-                w.activity.set_filter(i, tx);
+                if focused(w) && w.activity.detail.is_none() {
+                    w.activity.set_filter(i, tx);
+                }
             });
         chip = chip.child(label(
             title,
@@ -470,8 +611,20 @@ fn overview(window: &Window, width: f32) -> El {
         ));
         controls = controls.child(chip);
     }
-    let mut body = col().w_full().child(controls).child(el().h(24.));
-    if width >= 620. {
+    let mut body = col()
+        .w_full()
+        .child(filters.child(controls))
+        .child(el().h(24.));
+    if filter == ATTENTION && window.activity.demo.is_empty() && width >= 456. {
+        body = body
+            .child(label(
+                "Enter to jump   /   Delete to dismiss locally",
+                13.,
+                450.,
+                173,
+            ))
+            .child(el().h(12.));
+    } else if width >= 620. {
         let title = |name: &str| label(name, 13., 550., 160);
         body = body.child(
             row()
@@ -500,7 +653,9 @@ fn overview(window: &Window, width: f32) -> El {
     }
     if count == 0 {
         body = body.child(el().h(36.)).child(label(
-            if items.is_empty() {
+            if filter == ATTENTION {
+                "Nothing needs attention."
+            } else if items.is_empty() {
                 "Connect a terminal or inspect a job to see it here."
             } else {
                 "No matching activity."
@@ -633,7 +788,9 @@ fn detail(board: &Board, index: usize, number: usize, width: f32) -> El {
                 .items_center()
                 .gap(18.)
                 .child(super::button("Back", false, |w, _| {
-                    w.activity.close_detail()
+                    if focused(w) {
+                        w.activity.close_detail()
+                    }
                 }))
                 .child(label(run.name(), 21., 550., 245).shrink().truncate_middle()),
         )
@@ -683,6 +840,10 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
 }
 
 pub(crate) fn key(window: &mut Window, event: &KeyEvent, tx: &mut Tx) {
+    if !focused(window) {
+        return;
+    }
+    refresh(window);
     let board = &mut window.activity;
     if let Some((i, n)) = board.detail {
         match event.key {
@@ -695,6 +856,11 @@ pub(crate) fn key(window: &mut Window, event: &KeyEvent, tx: &mut Tx) {
         match event.key {
             Key::Right => board.set_filter((board.filter + 1) % FILTERS.len(), tx),
             Key::Left => board.set_filter((board.filter + FILTERS.len() - 1) % FILTERS.len(), tx),
+            Key::Delete | Key::Backspace if board.filter == ATTENTION => {
+                if let Some(Open::Pane(tab)) = board.selection {
+                    board.dismiss(tab);
+                }
+            }
             Key::Up | Key::Down | Key::Enter => {
                 // Keep a tab or run identity across updates. If it disappears,
                 // a stray Enter must not open the row that took its place.

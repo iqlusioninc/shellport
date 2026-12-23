@@ -3,5 +3,5 @@
 disallowed-methods = [
     { path = "shellguard_protocol::auth::Identity::load", reason = "use authority::Signer::load" },
     { path = "shellguard_protocol::auth::Identity::sign", reason = "use authority::Signer::sign with an exact permit" },
-    { path = "shellguard_client::login::Login::new", reason = "use session::authenticate with a permit" },
+    { path = "shellguard_client::login::Login::new", reason = "use the ShellGuard Tokio drivers with an exact permit" },
 ]

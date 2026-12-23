@@ -6,8 +6,14 @@
 //! means its visible contents survived the last update, even after a scroll.
 //! Cursor position and input modes have separate lifetimes.
 
+mod selection;
+mod style;
+
 use std::{collections::HashSet, ops::Range, sync::Arc};
 use vt100::Parser;
+
+pub use selection::Selection;
+pub use style::{CellStyle, StyleRun};
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub struct Glyph {
@@ -23,13 +29,32 @@ pub struct Row {
     pub text: String,
     pub glyphs: Vec<Glyph>,
     pub inverse: Vec<Range<u16>>,
+    /// Non-default cell attributes, in ascending column order.
+    pub styles: Vec<StyleRun>,
+    /// The emulator continued this line on the next row.
+    pub wrapped: bool,
+    /// Unwritten cells at the right margin. Explicit spaces are text.
+    pub padding: u16,
 }
 
 impl Row {
+    /// A pinned glyph uses the style of its leading cell. The renderer
+    /// can look it up without expanding the sparse runs to per-cell styles.
+    pub fn style_at(&self, col: u16) -> CellStyle {
+        let i = self.styles.partition_point(|run| run.cols.end <= col);
+        self.styles
+            .get(i)
+            .filter(|run| run.cols.start <= col)
+            .map_or_else(CellStyle::default, |run| run.style)
+    }
+
     fn read(&mut self, screen: &vt100::Screen, y: u16, cols: u16) {
         self.text.clear();
         self.inverse.clear();
         self.glyphs.clear();
+        self.styles.clear();
+        self.wrapped = screen.row_wrapped(y);
+        self.padding = cols;
         for x in 0..cols {
             let cell = screen.cell(y, x).expect("within the current screen");
             // vt100 gives the continuation default attributes. The leading
@@ -39,7 +64,23 @@ impl Row {
                 continue;
             }
             let width = if cell.is_wide() && x + 1 < cols { 2 } else { 1 };
-            if cell.inverse() {
+            // Compare styles in addition to text. Underlining a word
+            // changes exactly its row, even if every byte stayed put.
+            let style = CellStyle::from(cell);
+            if style != CellStyle::default() {
+                if let Some(run) = self.styles.last_mut()
+                    && run.cols.end == x
+                    && run.style == style
+                {
+                    run.cols.end += width;
+                } else {
+                    self.styles.push(StyleRun {
+                        cols: x..x + width,
+                        style,
+                    });
+                }
+            }
+            if style.inverse {
                 if let Some(span) = self.inverse.last_mut()
                     && span.end == x
                 {
@@ -49,6 +90,9 @@ impl Row {
                 }
             }
             let s = cell.contents();
+            if !s.is_empty() {
+                self.padding = cols - (x + width);
+            }
             match s.as_bytes() {
                 [c] if c.is_ascii() => self.text.push(char::from(*c)),
                 [] => self.text.push(' '),
@@ -65,7 +109,7 @@ impl Row {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Frame {
     pub cols: u16,
     pub rows: Vec<Arc<Row>>,

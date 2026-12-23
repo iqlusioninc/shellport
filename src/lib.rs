@@ -11,30 +11,32 @@ mod handles;
 mod input;
 pub use handles::{DetachHandle, InputWriter, ResizeHandle, ScreenReader};
 pub mod jobs;
+#[cfg(feature = "network")]
+pub mod network;
+pub mod observe;
 mod routes;
 mod session;
+#[cfg(test)]
 mod validate;
 
 pub use args::Args;
 pub use clipboard::PasteRequest;
-pub use display::{Frame, Glyph, Row};
+pub use display::{CellStyle, Frame, Glyph, Row, Selection, StyleRun};
 pub use input::Key;
 
 use clipboard::Deferred;
 use discovery::Endpoint;
 use display::Display;
 use session::{Event, Input};
+use shellguard::tokio::Cancellation;
 use shellguard_client::activity::Activity;
 use shellguard_protocol::{MAX_COLS, MAX_ROWS};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
-    },
+    sync::{Arc, Mutex},
     thread,
 };
+use tokio::sync::mpsc::{self, Sender};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 const INPUT_LIMIT: usize = 128;
@@ -51,8 +53,23 @@ enum Update {
 struct Mailbox {
     update: Option<Update>,
     activity: Option<Activity>,
+    revision: ActivityRevision,
     activity_changed: bool,
 }
+
+/// The lifetime of one uninterrupted display hint. Compare revisions
+/// locally to distinguish a repeated report from a new request with
+/// the same text. A revision confers no authority over its source.
+#[derive(Clone, Default)]
+pub struct ActivityRevision(Arc<()>);
+
+impl PartialEq for ActivityRevision {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ActivityRevision {}
 
 impl Mailbox {
     // Return true only for the first change since the last poll. A stream
@@ -61,6 +78,10 @@ impl Mailbox {
         if self.activity == next {
             return false;
         }
+        // Rotate the marker if anyone still holds it. Changes coalesced
+        // between frames cannot restore the identity of a dismissed hint.
+        // With no outstanding snapshots this requires no allocation.
+        Arc::make_mut(&mut self.revision.0);
         self.activity = next;
         !std::mem::replace(&mut self.activity_changed, true)
     }
@@ -100,7 +121,7 @@ impl Latest {
     // followed by Current indefinitely if the bytes still describe the
     // screen. Pair the last validated image with the last confirmed size
     // on the producer so either update can replace the other in the slot.
-    fn session(&self, mut size: (u16, u16)) -> impl FnMut(Event<'_>) -> anyhow::Result<()> {
+    fn session(&self, mut size: (u16, u16)) -> impl FnMut(Event) -> anyhow::Result<()> {
         let mut last = None;
         move |event| {
             match event {
@@ -110,7 +131,7 @@ impl Latest {
                     }
                     return Ok(());
                 }
-                Event::Screen(bytes) => last = Some(Arc::new(validate::screen(bytes)?)),
+                Event::Screen(text) => last = Some(Arc::new(text)),
                 Event::Resized(confirmed) => size = confirmed,
                 Event::Closed => {
                     self.publish(Update::Notice("Shell closed.".into()));
@@ -135,8 +156,8 @@ struct Connection {
     tab_host: Option<String>,
     tab_destination: Option<String>,
     focus: handles::Focus,
-    send: SyncSender<Input>,
-    cancel: Arc<AtomicBool>,
+    send: Sender<Input>,
+    cancel: Cancellation,
     // Only used while waiting for an asynchronous clipboard read or a
     // local decision. Never share the queue or its tickets across logins.
     deferred: VecDeque<Deferred>,
@@ -145,7 +166,7 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel.cancel();
     }
 }
 
@@ -231,12 +252,18 @@ impl Shellport {
     /// Read the current attachment's display hints without acquiring a
     /// screen or consuming a frame. Terminal output cannot grant approval.
     pub fn activity(&self) -> Option<Activity> {
-        let activity = self.latest.slot.lock().unwrap().activity?;
-        Some(if matches!(self.page, Page::Detaching) {
-            Activity::Detaching
-        } else {
-            activity
-        })
+        self.activity_snapshot().map(|(value, _)| value)
+    }
+
+    /// Read the hint and its local revision under one mailbox lock.
+    /// Replacing the connection also replaces the entire mailbox.
+    pub fn activity_snapshot(&self) -> Option<(Activity, ActivityRevision)> {
+        let slot = self.latest.slot.lock().unwrap();
+        let mut activity = slot.activity?;
+        if matches!(self.page, Page::Detaching) {
+            activity = Activity::Detaching;
+        }
+        Some((activity, slot.revision.clone()))
     }
 
     /// Re-arm notifications for an overview that displays this pane. Call
@@ -360,8 +387,8 @@ impl Shellport {
                 return;
             }
         };
-        let (tx, rx) = mpsc::sync_channel(INPUT_LIMIT);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel(INPUT_LIMIT);
+        let cancelled = Cancellation::default();
         let pending = self.args.routes.terminal();
         let peers = match &self.page {
             Page::Picker { peers, .. } | Page::Address { peers, .. } => peers.as_slice(),
@@ -396,11 +423,13 @@ impl Shellport {
                     addr,
                     size,
                     rx,
-                    || cancelled.load(Ordering::Acquire),
+                    cancelled.clone(),
                     mailbox.session(size),
                 )
             });
-            if let Err(e) = result {
+            if let Err(e) = result
+                && !cancelled.is_cancelled()
+            {
                 mailbox.publish(Update::Notice(format!("ShellGuard error. {e:#}")));
             }
         });
@@ -680,7 +709,7 @@ fn matches<'a>(peers: &'a [Endpoint], filter: &'a str) -> impl Iterator<Item = &
 mod tests {
     use super::*;
     use clap::Parser;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn jobs_only_launch_cannot_be_mistaken_for_terminal_arguments() {
@@ -853,6 +882,22 @@ mod tests {
         assert_eq!(app.activity(), None);
         assert_eq!(wakes.load(Ordering::Relaxed), 5);
         assert!(matches!(latest.take(), Some(Update::Notice(_))));
+    }
+
+    #[test]
+    fn coalesced_clear_and_repeat_begin_a_new_attention_episode() {
+        use shellguard_protocol::signals::ProgramState;
+
+        let mut slot = Mailbox::default();
+        let blocked = Some(Activity::Interactive(ProgramState::Blocked, None, None));
+        assert!(slot.set_activity(blocked));
+        let before = slot.revision.clone();
+        assert!(!slot.set_activity(blocked));
+        assert!(before == slot.revision);
+        assert!(!slot.set_activity(Some(Activity::interactive())));
+        assert!(!slot.set_activity(blocked));
+        assert!(before != slot.revision);
+        assert!(slot.revision != Mailbox::default().revision);
     }
 
     #[test]

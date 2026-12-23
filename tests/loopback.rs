@@ -496,3 +496,183 @@ fn inspect_without_collecting_or_replacing_the_terminal() -> Result<()> {
     terminal.wait("terminal progress", |p| counter(p) > first)?;
     terminal.detach()
 }
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, SHELLPORT_SGD and SHELLPORT_SG"]
+fn observer_rejects_credential_substitution() -> Result<()> {
+    use shellport::observe::State;
+
+    let (_demo, target) = Demo::start(false, &["--jobs", "--watch"])?;
+    let arg = |name: &str| {
+        let mut words = target.split_ascii_whitespace();
+        words.find(|&s| s == name)?;
+        words.next()
+    };
+    let dir = arg("--config-dir").context("missing pairing")?;
+    let host = arg("--jobs-endpoint").context("missing endpoint")?;
+    let key = arg("--observer-identity").context("missing viewer")?;
+    let job = arg("--observe").context("missing job")?;
+    let rejected = |mut args: Args, expected: &str| -> Result<()> {
+        let handle = args.take_observer().context("missing observer")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reader = handle.start(Arc::new(move || {
+            let _ = tx.try_send(());
+        }))?;
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            rx.recv_timeout(until.saturating_duration_since(Instant::now()))?;
+            let Some(s) = reader.poll() else { continue };
+            ensure!(
+                s.stdout.is_empty() && s.stderr.is_empty(),
+                "unexpected disclosure"
+            );
+            match s.state {
+                State::Connecting => (),
+                State::Failed(error) if error.contains(expected) => return Ok(()),
+                state => bail!("expected local rejection, got {state:?}"),
+            }
+        }
+    };
+
+    // There is a valid default next to the observer key. Ignoring this
+    // explicit override would disclose real output from the live command.
+    rejected(
+        Args::try_parse_from([
+            "shellport",
+            "--config-dir",
+            dir,
+            "--observe",
+            job,
+            "--observer-identity",
+            key,
+            "--certificate",
+            &format!("{dir}/missing-cert.pub"),
+            host,
+        ])?,
+        "read OpenSSH user certificate",
+    )?;
+
+    // Different files and certificates, same public subject. Use a
+    // disposable fixture key as issuer. Only the jobs listener is contacted
+    // if this check regresses, and it would accept the observer certificate.
+    let copy = format!("{dir}/another");
+    for suffix in ["", ".pub"] {
+        std::fs::copy(format!("{key}{suffix}"), format!("{copy}{suffix}"))?;
+    }
+    let issued = Command::new("ssh-keygen")
+        .current_dir(dir)
+        .args([
+            "-q",
+            "-s",
+            "id_ed25519",
+            "-I",
+            "shellport-copy",
+            "-n",
+            "shell",
+            "another.pub",
+        ])
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(issued.success(), "could not certify the copied test key");
+    rejected(
+        Args::try_parse_from([
+            "shellport",
+            "--config-dir",
+            dir,
+            "--observe",
+            job,
+            "--observer-identity",
+            key,
+            "--jobs-endpoint",
+            host,
+            "-i",
+            &copy,
+            "terminal",
+        ])?,
+        "different SSH keys",
+    )
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, SHELLPORT_SGD and SHELLPORT_SG"]
+fn observer_reads_both_streams_without_consuming_owner_output() -> Result<()> {
+    use shellport::observe::State;
+
+    let (_demo, target) = Demo::start(
+        false,
+        &["--jobs", "--watch", "--rate", "20", "--burst", "1"],
+    )?;
+    let mut args =
+        Args::try_parse_from(std::iter::once("shellport").chain(target.split_ascii_whitespace()))?;
+    let job = args.take_observer().context("missing observer")?;
+    let (tx, wake) = mpsc::sync_channel(1);
+    let mut terminal = Client {
+        app: Shellport::new(
+            args.clone(),
+            Arc::new(move || {
+                let _ = tx.try_send(());
+            }),
+        ),
+        wake,
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut reader = job.start(Arc::new(move || {
+        let _ = tx.try_send(());
+    }))?;
+    terminal.wait("initial terminal", |p| counter(p) > 0)?;
+    let first = counter(&terminal.app);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let offsets = loop {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        let Some(s) = reader.poll() else { continue };
+        ensure!(
+            matches!(s.state, State::Connecting | State::Live),
+            "{:?}",
+            s.state
+        );
+        if s.stdout.contains("block ") && s.stderr.contains("checkpoint ") {
+            assert!(!s.stdout.contains("checkpoint ") && !s.stderr.contains("block "));
+            break s.offsets;
+        }
+    };
+    assert!(reader.resume().is_err());
+
+    // Both roles share this window's route reservations. An owner cannot
+    // displace the viewer with another login, even from a different pane.
+    let inspect = args
+        .jobs_at(Some(&terminal.app), job.endpoint().into())?
+        .inspect(job.job())?;
+    let query = || {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pending = inspect.refresh(Arc::new(move || {
+            let _ = tx.try_send(());
+        }))?;
+        rx.recv_timeout(Duration::from_secs(20))?;
+        pending.poll().context("missing owner inspection")?
+    };
+    let error = query().err().context("displaced observer")?;
+    ensure!(error.to_string().contains("already in use"), "{error}");
+    reader.stop();
+    assert_eq!(reader.poll().unwrap().state, State::Stopped);
+
+    // Local stop is immediate. Let Leave retire its route before retrying.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        match query() {
+            Err(error)
+                if error.to_string().contains("already in use") && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            value => break value?,
+        }
+    };
+    assert_eq!(result.job, job.job());
+    for (stream, seen) in result.streams.unwrap().iter().zip(offsets) {
+        assert_eq!((stream.first, stream.sent), (0, 0));
+        assert!(stream.end >= seen && seen > 0);
+    }
+    assert!(reader.poll().is_none());
+    terminal.wait("continued terminal output", |p| counter(p) > first)?;
+    terminal.detach()
+}

@@ -1,0 +1,202 @@
+# Shellport design
+
+A shell should be easy to reach and hard to act on by accident. Open a
+window, choose a machine, and type. Everything else should be quiet until
+the user has a reason to bring it into view.
+
+The test for a new control is whether the user can predict **which object
+will change, who can act on it, and when that authority ends**. Use the
+same questions when designing the Rust interface behind the control.
+
+## The workspace
+
+Give the terminal the whole window by default. Use white text on black
+and a solid green block cursor for unstyled text. Respect the application's
+colors and cursor visibility. Reserve color in the surrounding UI for
+information worth interrupting someone for. Pair each indicator with text.
+
+Keep the tab rail narrow. The selected tab has rounded shoulders and a
+black surface continuous with the pane. Inactive tabs are dark gray. Leave
+room for native window controls on both edges. A plus opens a fresh picker.
+Prefer a short Tailscale name, expanding ambiguous labels to distinguish
+the destinations. Only local state supplies chrome and window titles.
+
+A split puts two existing views on screen. Expanding one leaves the other
+connected. Resizing sends geometry to each visible terminal. At most one
+terminal receives keys, and only in an active window. Switching views,
+opening a tool, or losing focus retires pending paste decisions. A delayed
+clipboard read cannot send input to a different attachment.
+
+**Actions** filters a finite set of local choices. **Activity** helps the
+user return to a pane that needs attention. A PTY can report a question
+or draw something that looks like a dialog. Jump moves focus. Dismiss
+clears that occurrence. Neither sends an answer. Keep decisions that
+delegate authority in controls owned by the local window.
+
+## The powerbox
+
+**Shellport mediates delegation. ShellGuard enforces the resulting authority.**
+
+Shellport can restrict which operation a component may request. ShellGuard
+decides whether the authenticated caller may perform it. For a download,
+both ends agree on the account, service name, direction, and byte count.
+Each host separately controls the path and the local lease. Never promise
+that shortening a local lease rewrites policy on the other host.
+
+Suppose a build monitor needs to show the state of one job. It asks for
+a status reader. The window shows the jobs the user can choose from.
+The user picks one. The monitor gets a handle that can refresh that job's
+summary. It never sees the other candidates or gets to name another job
+on the next refresh.
+
+This is the [powerbox pattern](https://docs.sandstorm.io/en/latest/developing/powerbox/).
+A trusted chooser holds the broader authority. Choosing an object and a
+specific use delegates just that use to the requester. A checkbox saying
+"Allow networking" would leave the most important choices to the requester.
+
+The build monitor is a design example. **Network** is the first working
+version. It has one candidate, supplied by the local operator at launch.
+The window can narrow the lifetime before spending the offer. There is no
+ambient service list, automatic prompt from a peer, or persistent approval.
+Keep the architectural term in the design and use ordinary verbs in the UI.
+
+### One forward
+
+Consider a local preview of a web service on the peer. The review names
+the service, account, UDP endpoint, pairing, signing identity, certificate,
+handshake, listener, and target. The listening host matters because its
+other processes can also use the forward.
+
+![The operator has shortened the local lease from 90 seconds to 30. The offer still awaits a decision.](docs/network.png)
+
+1. **Choose the scope.** The selected lease starts at the local limit.
+   Above 30 seconds the user can shorten it to 30 seconds. Smaller limits
+   stay intact. Choosing a duration contacts nobody. Decline discards the
+   offer. In a split, the first click in the inactive pane only focuses it.
+2. **Listen here.** A fresh click in the focused pane consumes the
+   offer for one launch plan. A change of focus, modal state, or lease
+   invalidates an earlier press. A retained callback carries a revision
+   and a choice. It cannot supply a new endpoint, path, or credential.
+3. **Use the service.** Once the local listener reports its port, the
+   address replaces the automatic port placeholder. One lease can cover
+   multiple TCP connections. For **Listen on peer**, check the assigned
+   port on that host. A running worker alone cannot confirm a remote bind.
+4. **Stop.** The window closes the worker's control pipe. Stopping and
+   stopped are distinct. Each host enforces its own lease and certificate
+   validity. Closing the window also releases the local handle. Switching
+   tabs leaves the service running.
+
+![The same service has a bound local port, a 30-second lease, and a Stop control.](docs/network-listening.png)
+
+The following distinction matters when handing authority to a component.
+
+| Object | Who holds it | What possession permits |
+| --- | --- | --- |
+| `Powerbox` | Trusted Network chooser | Grant one fixed service with a bounded local lease, or drop it |
+| `Plan` | Local launch code | Start that service once, consuming the plan |
+| `Running` | Service controller | Poll or stop just that worker |
+| `Summary`, port number, path, job ID, or receipt | Display code | No authority to launch or retarget a service |
+
+The first three are capabilities inside Shellport's Rust interfaces. A
+cloned launch shares the same extraction. Editing a display copy cannot
+change the offer. Failure consumes the plan too. The local chooser is
+trusted code. A native component running under the same user could open
+its own sockets or credentials. The worker has a separate lifetime and
+runs under that user. It provides no sandbox against such a component.
+
+### One file
+
+**Send file** names a local source. **Save file** names a new destination.
+Show the whole local path, exact byte count, and peer before the decision.
+The other host chooses its own path. Each transfer consumes one plan.
+Show **Published** only after the adapter reports success. A stop or lost
+reply can race publication. Preserve **Outcome unknown** and let the user
+check the destination. Never retry automatically or open a received file.
+
+![A 42-byte download has a publication receipt while the terminal on the left continues scrolling.](docs/network-download.png)
+
+A launch plan binds a path. After authorization, the worker opens the
+parent directory with `cap-std` and passes that handle and one leaf name to
+`cap-async`. A receiver stages the bytes privately. Only the adapter can
+commit the publication, once, without replacing a file.
+
+The interval between review and open still matters. A future native
+chooser should delegate an already opened source or a publisher for one
+new file. That would pin the choice at review time. Stopping future
+access cannot recall bytes already delivered.
+
+### Extending the chooser
+
+Prefer a separate typed handle for each use. Keep the inventory in the
+window. Bind an asynchronous answer to the original request and recipient.
+If either has gone away, drop the answer. Declining must not disclose
+which other candidates were available.
+
+| Request | Give the consumer | Keep separate |
+| --- | --- | --- |
+| Follow a build | `JobStatus` for one job | Owner inspection, output, retry, and cancellation |
+| Read logs | `JobObserver` for one job with independent stream positions | Shell input and the owner's collection cursors |
+| Copy a selection | The selected text after a local copy action | Live screen access and paste |
+| Preview a service | A single fixed launch or an already connected stream | The signer, peer inventory, and arbitrary dialing |
+
+Jobs and Output already have narrow handles. A general resource chooser
+for independent clients is future work. For a long-lived reader, interpose
+a revocable forwarder. Check it again on delivery, including queued replies.
+Revocation stops later disclosures. The reader may retain earlier answers.
+Keep a failed status request restricted even if an owner key is available.
+
+## Use the network
+
+Tailscale provides candidate addresses. A name, an online indicator, and
+tailnet membership confer no ShellGuard authority. Support explicit
+addresses and localhost. Never probe a list of devices to populate a menu.
+
+Use TCP inside the WireGuard tunnel for independent connections. Please
+do not reinvent SSH channels. Let TCP handle stream ordering, flow control,
+and half-close. Keep service authorization separate from shell attachment.
+The current adapter uses a dedicated pairing and listener for one service.
+It does not share a live terminal's transport. Both operators select the
+operation. ShellGuard checks the signed request and server policy.
+
+A dynamic proxy would let its consumer choose subsequent destinations.
+That is much broader authority than a fixed forward. Before adding one,
+specify who selects the allowed destinations, where each connection is
+checked, and how to retire existing connections. The fixed forward is the
+useful first case.
+
+## Keep a live terminal responsive
+
+A ShellGuard delta edits serialized repaint bytes. A splice can split a
+UTF-8 sequence, move the cursor, or change the style of every later cell.
+Reconstruct and validate the complete screen before deciding what to draw.
+Keep the protocol baseline even when the window skips an intermediate image.
+
+Give each attachment its own worker and one pending complete image. Wake
+the window when that slot goes from empty to full. Let a hidden pane keep
+up with the wire. On return, decode the latest image at its negotiated
+geometry. Ordered keys, resize, and detach use a separate bounded queue.
+Surface overload. Never move pending input to a new attachment.
+
+Reuse equal Rune grid rows, including rows that moved during a scroll.
+Confirm equality after a hash match. Keep the caret and selection separate
+so cursor motion alone needs no new text shaping. Respect wide cells and
+combining marks. Measure latency, idle wakeups, and actual Metal work on
+the target Mac before claiming GPU savings.
+
+Find and selection freeze one visible screen while live updates continue.
+Return to the newest image when the tool closes. Missing lines between
+repaints cannot be recovered as scrollback. A future local PTY backend
+will need to own its own history, terminal replies, and child lifetime.
+
+## Say what is known
+
+Job status is a snapshot. Output follows stdout and stderr independently.
+Mark missing bytes and require a choice before skipping a retention gap.
+End of output alone cannot establish success. Keep step history in the
+demo until a real workflow protocol identifies runs, steps, and attempts.
+Likewise, only a detach receipt confirms detach.
+
+See [the authority boundaries](docs/authority.md), [the local policy
+checks](policy/README.md), and [the live examples](README.md#network-services).
+The screenshots use disposable Linux loopback fixtures and Rune's CPU
+renderer. The forward and the download are separate runs.

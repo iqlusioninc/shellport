@@ -93,11 +93,17 @@ jobs:
             echo 'The Shikaku VM must stay out of application dependencies'
             exit 1
           fi
+          cargo tree --locked --edges normal,features --prefix none > "$RUNNER_TEMP/default.txt"
+          # The UDP driver is shared with ordinary terminals.
+          if grep -E '^(cap-async v|cap-std v|smoltcp v|shellguard-network feature "services"|shellguard feature "cli")' "$RUNNER_TEMP/default.txt"; then
+            echo 'Keep the CLI and optional network services out of the default build'
+            exit 1
+          fi
       - name: Test the headless and Rune paths
         run: |
           cargo test --locked --no-default-features
           cargo test --locked --all-features
       - name: Exercise owner and reader credentials on real loopback listeners
         run: |
-          cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin sgd --features ml-kem
-          cargo test --locked --all-features --test loopback -- --ignored
+          cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin sgd --features network,ml-kem
+          cargo test --locked --all-features --test loopback --test network -- --ignored

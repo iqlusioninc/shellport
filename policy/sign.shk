@@ -3,14 +3,17 @@
 struct Attempt {
     cancelled: bool,
     same_request: bool,
+    matching_signer: bool,
 }
 
 predicate sign(a: Attempt) {
     require !a.cancelled;
     require a.same_request;
+    require a.matching_signer;
 }
 
 entry sign {
     a.cancelled = flag:0;
     a.same_request = flag:1;
+    a.matching_signer = flag:2;
 }

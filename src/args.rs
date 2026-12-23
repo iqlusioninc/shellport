@@ -3,14 +3,21 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{authority::Permit, discovery, routes::Routes, session::Options};
+use crate::{
+    authority::{ObserverBinding, Permit},
+    discovery,
+    routes::Routes,
+    session::Options,
+};
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use shellguard_protocol::{PORT, SessionRequest, jobs::JobRef};
 
 #[derive(Parser, Clone)]
 #[command(
     version,
+    group(ArgGroup::new("job_destination").args(["inspect", "observe"])),
+    group(ArgGroup::new("observer_key").args(["identity", "observer_identity"]).multiple(true)),
     about = "Shellport | ShellGuard terminal. With no host, choose a Tailscale peer."
 )]
 pub struct Args {
@@ -30,8 +37,18 @@ pub struct Args {
     /// Use only the restricted reader profile. Requires a status certificate.
     #[arg(long, value_name = "JOB", requires = "host", conflicts_with_all = ["resume", "session", "jobs_endpoint"])]
     status: Option<JobRef>,
-    /// Keep HOST as the terminal and use this separate listener for --inspect.
-    #[arg(long, value_name = "HOST:PORT", requires = "inspect")]
+    /// Observe one command's output with a dedicated observer certificate.
+    #[arg(long, value_name = "JOB", requires_all = ["host", "observer_key"],
+        conflicts_with_all = ["status", "resume", "session"])]
+    observe: Option<JobRef>,
+    /// Use this identity only for --observe. Required alongside a terminal.
+    #[arg(long, value_name = "PATH", requires = "observe")]
+    observer_identity: Option<PathBuf>,
+    /// Override the observer certificate. In a pair --certificate belongs to the shell.
+    #[arg(long, value_name = "PATH", requires = "observe")]
+    observer_certificate: Option<PathBuf>,
+    /// Keep HOST as the terminal and use this listener for --inspect or --observe.
+    #[arg(long, value_name = "HOST:PORT", requires = "job_destination")]
     jobs_endpoint: Option<String>,
     /// Print visible Tailscale endpoints and exit without connecting.
     #[arg(long, conflicts_with = "host")]
@@ -63,33 +80,39 @@ pub struct Args {
     /// Require the experimental hybrid handshake. Build with --features ml-kem.
     #[arg(long)]
     ml_kem: bool,
+    #[cfg(feature = "network")]
+    #[command(flatten)]
+    network: crate::network::Selection,
 }
 
 /// Snapshot only policy facts. No key, address, or host label confers
 /// any local permission. Only the argument adapter constructs these.
 #[derive(Clone, Copy)]
 pub(crate) struct Launch {
-    list: bool,
+    no_login: bool,
     reader: bool,
     inspect: bool,
     separate: bool,
     resume: bool,
+    observer: Option<JobRef>,
 }
 
 impl Launch {
     fn read(
-        list: bool,
+        no_login: bool,
         status: Option<JobRef>,
         inspect: Option<&str>,
         jobs_endpoint: Option<&str>,
         resume: bool,
+        observer: Option<JobRef>,
     ) -> Self {
         Self {
-            list,
+            no_login,
             reader: status.is_some(),
             inspect: inspect.is_some(),
             separate: jobs_endpoint.is_some(),
             resume,
+            observer,
         }
     }
 
@@ -103,16 +126,30 @@ impl Launch {
             inspect.then_some("job"),
             separate.then_some("host"),
             resume,
+            None,
         )
     }
 
-    pub(crate) fn flags(self) -> [bool; 5] {
+    #[cfg(kani)]
+    pub(crate) fn symbolic_observer(flags: [bool; 5], job: JobRef) -> Self {
+        Self {
+            observer: Some(job),
+            ..Self::symbolic(flags)
+        }
+    }
+
+    pub(crate) fn observer_job(self) -> Option<JobRef> {
+        self.observer
+    }
+
+    pub(crate) fn flags(self) -> [bool; 6] {
         [
-            self.list,
+            self.no_login,
             self.reader,
             self.inspect,
             self.separate,
             self.resume,
+            self.observer.is_some(),
         ]
     }
 
@@ -128,12 +165,18 @@ impl Launch {
 
 impl Args {
     pub(crate) fn launch(&self) -> Launch {
+        // Flag zero disables every login surface. A standalone service
+        // stays restricted after extraction and across clones of Args.
+        let no_login = self.list;
+        #[cfg(feature = "network")]
+        let no_login = no_login || (self.network.selected() && self.host.is_none());
         Launch::read(
-            self.list,
+            no_login,
             self.status,
             self.inspect.as_deref(),
             self.jobs_endpoint.as_deref(),
             self.resume,
+            self.observe,
         )
     }
 
@@ -171,6 +214,8 @@ impl Args {
         }
         Self {
             host: None,
+            #[cfg(feature = "network")]
+            network: Default::default(),
             session: None,
             resume: false,
             inspect: None,
@@ -193,8 +238,93 @@ impl Args {
         Some((endpoint, reference, reader))
     }
 
+    fn observer_options(&self, job: JobRef) -> Result<Options> {
+        let mut options = self.options();
+        let terminal = if self.jobs_endpoint.is_some() {
+            let (key, certificate) = options.paths(&options.directory()?);
+            let observer = self.observer_identity.as_ref().context(
+                "supply a separate --observer-identity for an observer alongside a terminal",
+            )?;
+            ensure!(*observer != key, "supply a separate --observer-identity");
+            options.identity = Some(observer.clone());
+            options.certificate = self.observer_certificate.clone();
+            Some(certificate)
+        } else {
+            // A standalone launch has exactly one credential. Never drop an
+            // explicit certificate and fall back to the file beside the key.
+            if let Some(key) = &self.observer_identity {
+                ensure!(
+                    self.identity.is_none(),
+                    "specify only one observer identity"
+                );
+                options.identity = Some(key.clone());
+            }
+            if let Some(cert) = &self.observer_certificate {
+                ensure!(
+                    self.certificate.is_none(),
+                    "specify only one observer certificate"
+                );
+                options.certificate = Some(cert.clone());
+            }
+            None
+        };
+        options.observer = Some(ObserverBinding::new(job, terminal).into());
+        Ok(options)
+    }
+
+    /// Bind the observer to one job and credential before starting any worker.
+    /// Without a separate listener the entire launch stays observer-only, even
+    /// after consuming the host. Refusing a paired request cannot turn it into
+    /// a request signed by the terminal's key.
+    pub fn take_observer(&mut self) -> Option<crate::observe::JobObserver> {
+        let job = self.observe?;
+        let launch = self.launch();
+        let options = self.observer_options(job).ok();
+        let host = self.jobs_endpoint.take().or_else(|| self.host.take())?;
+        self.observer_identity = None;
+        self.observer_certificate = None;
+        if options.is_none() {
+            // Direct library callers can skip read(). Fail closed for both
+            // roles, including a second attempt to extract the destination.
+            self.host = None;
+        } else if self.host.is_some() {
+            self.observe = None;
+        }
+        Some(crate::observe::JobObserver::new(
+            launch,
+            self.routes.clone(),
+            options,
+            host,
+            self.port,
+            job,
+        ))
+    }
+
     pub fn target(&self) -> Option<&str> {
         self.host.as_deref()
+    }
+
+    #[cfg(feature = "network")]
+    fn network_shell(&self) -> Result<Option<Options>> {
+        ensure!(
+            self.host.is_some()
+                || (self.identity.is_none()
+                    && self.certificate.is_none()
+                    && self.user.is_none()
+                    && self.tailscale.is_none()),
+            "use --network-dir, --network-identity and --network-certificate for a standalone service"
+        );
+        Ok(self.host.as_ref().map(|_| self.options()))
+    }
+
+    /// Give the trusted window one service choice across all launch clones.
+    #[cfg(feature = "network")]
+    pub fn take_network(&mut self) -> Option<crate::network::Powerbox> {
+        if !self.network.selected() {
+            return None;
+        }
+        self.network
+            .take(self.ml_kem, self.network_shell().ok()?, self.routes.clone())
     }
 
     /// Rune can take its own headless options after the separator.
@@ -215,6 +345,13 @@ impl Args {
             !args.ml_kem || cfg!(feature = "ml-kem"),
             "rebuild with --features ml-kem"
         );
+        if let Some(job) = args.observe {
+            args.observer_options(job)?;
+        }
+        #[cfg(feature = "network")]
+        if args.network.selected() {
+            args.network.summary(args.ml_kem, args.network_shell()?)?;
+        }
         Ok(Some(args))
     }
 
@@ -225,6 +362,7 @@ impl Args {
             certificate: self.certificate.clone(),
             user: self.user.clone(),
             ml_kem: self.ml_kem,
+            observer: None,
         }
     }
 }
