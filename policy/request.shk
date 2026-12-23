@@ -1,0 +1,16 @@
+; Client authority before opening a link. Positive lists only.
+; Flags: 0 list-only, 1 status-only, 2 pending inspection, 3 separate
+; Jobs destination, 4 resume. Words: 0 calling surface, 1 signed verb.
+; Terminal (0) may only New (0) or Resume (1), as selected at launch.
+; Owner inspector (1) may only Lookup (2) or Inspect (3).
+; Reader (2) may only Status (4), including when an owner opts down.
+(and (not flag:0)
+  (or (and (eq.word word:0 const:0)
+        (and (not flag:1)
+          (and (or (not flag:2) flag:3)
+            (or (and (not flag:4) (eq.word word:1 const:0))
+                (and flag:4 (eq.word word:1 const:1))))))
+    (or (and (eq.word word:0 const:1)
+          (and (not flag:1)
+            (or (eq.word word:1 const:2) (eq.word word:1 const:3))))
+        (and (eq.word word:0 const:2) (eq.word word:1 const:4)))))

@@ -1,0 +1,16 @@
+// Only a permit can reach this check. Equality covers the entire typed
+// SessionRequest, including the shell selector or both operation halves.
+struct Attempt {
+    cancelled: bool,
+    same_request: bool,
+}
+
+predicate sign(a: Attempt) {
+    require !a.cancelled;
+    require a.same_request;
+}
+
+entry sign {
+    a.cancelled = flag:0;
+    a.same_request = flag:1;
+}

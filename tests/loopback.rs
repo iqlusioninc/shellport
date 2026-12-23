@@ -1,0 +1,498 @@
+//! Live, display-server-free tests using Shellport's real loopback launcher.
+//! Run as a non-root user with ssh-keygen and local builds of sg and sgd.
+
+use std::{
+    env,
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use shellguard_client::{activity::Activity, protocol::signals::SignalParser};
+use shellport::{Args, Key, Shellport};
+
+struct Demo {
+    process: Child,
+    operation: String,
+    reader_args: String,
+}
+
+impl Drop for Demo {
+    fn drop(&mut self) {
+        // Give the launcher its normal cleanup path even on assertion failure.
+        // The child owns the temporary keys and reaps its own sgd listener.
+        if let Ok(None) = self.process.try_wait() {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &self.process.id().to_string()])
+                .status();
+        }
+        let _ = self.process.wait();
+    }
+}
+
+impl Demo {
+    fn start(hybrid: bool, workload: &[&str]) -> Result<(Self, String)> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_shellport-demo"));
+        cmd.arg("--sgd")
+            .arg(
+                env::var_os("SHELLPORT_SGD")
+                    .unwrap_or_else(|| "deps/shellguard/target/debug/sgd".into()),
+            )
+            .arg("--sg")
+            .arg(
+                env::var_os("SHELLPORT_SG")
+                    .unwrap_or_else(|| "deps/shellguard/target/debug/sg".into()),
+            )
+            .args(["--seconds", "120"])
+            .args(workload)
+            .stdout(Stdio::piped());
+        if hybrid {
+            cmd.arg("--ml-kem");
+        }
+        let mut demo = Self {
+            process: cmd.spawn()?,
+            operation: String::new(),
+            reader_args: String::new(),
+        };
+        let mut args = None;
+        let reader = BufReader::new(demo.process.stdout.take().unwrap());
+        for line in reader.lines() {
+            let line = line?;
+            if let Some(op) = line.strip_prefix("Operation ") {
+                demo.operation = op.to_owned();
+            }
+            if let Some(reader) = line.strip_prefix("Reader: ") {
+                demo.reader_args = reader.to_owned();
+            }
+            if let Some(target) = line.strip_prefix(if hybrid {
+                "cargo run --locked --features ml-kem -- "
+            } else {
+                "cargo run --locked -- "
+            }) {
+                args = Some(target.to_owned());
+            }
+            if line.starts_with("Listener stops") {
+                break;
+            }
+        }
+        Ok((
+            demo,
+            args.context("demo did not print a connection command")?,
+        ))
+    }
+}
+
+struct Client {
+    app: Shellport,
+    wake: mpsc::Receiver<()>,
+}
+
+impl Client {
+    fn connect(target: &str, resume: bool) -> Result<Self> {
+        let args = Args::try_parse_from(
+            ["shellport", "-S", "lorem"]
+                .into_iter()
+                .chain(resume.then_some("-r"))
+                .chain(target.split_ascii_whitespace()),
+        )?;
+        let (tx, wake) = mpsc::sync_channel(1);
+        let app = Shellport::new(
+            args,
+            Arc::new(move || {
+                let _ = tx.try_send(());
+            }),
+        );
+        Ok(Self { app, wake })
+    }
+
+    // Wait for real notifications. Intermediate repaints can be coalesced,
+    // so require progress rather than a particular PTY line or frame count.
+    fn wait(&mut self, goal: &str, ready: impl Fn(&Shellport) -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.wake
+                .recv_timeout(
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .context("deadline")?,
+                )
+                .with_context(|| format!("waiting for {goal}"))?;
+            self.app.poll();
+            if let Some(error) = self
+                .app
+                .frame()
+                .rows
+                .iter()
+                .find(|row| row.text.starts_with("ShellGuard error."))
+            {
+                bail!("{}", error.text.trim_end());
+            }
+            if ready(&self.app) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn detach(&mut self) -> Result<()> {
+        ensure!(self.app.is_live());
+        self.app.key(Key::Text("]".into()), true, false, false);
+        self.wait("detach receipt", |app| {
+            !app.is_live()
+                && app
+                    .frame()
+                    .rows
+                    .iter()
+                    .any(|row| row.text.trim_end() == "Detached. Resume with -r -S 1.")
+        })
+    }
+}
+
+fn counter(app: &Shellport) -> u64 {
+    app.frame()
+        .rows
+        .iter()
+        .rev()
+        .find_map(|row| {
+            let (value, _) = row.text.split_once(" Lorem ipsum")?;
+            value.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd"]
+fn hidden_terminal_reports_a_question_without_consuming_the_repaint() -> Result<()> {
+    let (_demo, target) = Demo::start(false, &["--question", "--rate", "20", "--burst", "1"])?;
+    let mut client = Client::connect(&target, false)?;
+    client.app.set_focused(false);
+    let mut parser = SignalParser::new();
+    assert!(parser.feed(b"\x1b]7501;state=blocked:kind=question\x07"));
+    let question = Activity::terminal(parser.signals());
+    assert_ne!(question, Activity::interactive());
+
+    // Only consume activity wakes. The first image stays pending while
+    // the server continues to send the most recent statement of status.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while client.app.activity() != Some(question) {
+        client
+            .wake
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        client.app.poll_activity();
+    }
+    assert!(!client.app.is_live());
+    assert!(client.app.input_writer().is_none());
+
+    client.app.set_focused(true);
+    client.app.poll();
+    if counter(&client.app) == 0 {
+        client.wait("visible terminal", |app| counter(app) > 0)?;
+    }
+    assert_eq!(client.app.activity(), Some(question));
+    client.detach()?;
+    assert_eq!(client.app.activity(), None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd"]
+fn new_tab_leaves_the_original_listener_attached() -> Result<()> {
+    let (_demo, target) = Demo::start(false, &["--rate", "30", "--burst", "1"])?;
+    let args = Args::try_parse_from(
+        ["shellport", "--tailscale", "/nonexistent"]
+            .into_iter()
+            .chain(target.split_ascii_whitespace()),
+    )?;
+    let host = args.target().context("missing listener")?.to_owned();
+    let (tx, wake) = mpsc::sync_channel(1);
+    let mut first = Client {
+        app: Shellport::new(
+            args,
+            Arc::new(move || {
+                let _ = tx.try_send(());
+            }),
+        ),
+        wake,
+    };
+    first.wait("first attachment", |app| counter(app) > 0)?;
+    ensure!(first.app.tab_host() == Some("localhost"));
+    let before = counter(&first.app);
+    let mut extra = first.app.new_tab();
+    ensure!(extra.can_close() && extra.tab_host().is_none() && !first.app.can_close());
+    // Use the same direct-entry keys as the local picker. The original
+    // pane is hidden, so its latest image is deliberately left unread.
+    extra.key(Key::Text("l".into()), true, false, false);
+    extra.key(Key::Text(host), false, false, false);
+    extra.key(Key::Enter, false, false, false);
+    ensure!(!extra.can_close());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !extra.poll() {
+        ensure!(Instant::now() < deadline, "waiting for local notice");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ensure!(
+        extra.can_close()
+            && extra.tab_host().is_none()
+            && extra
+                .frame()
+                .rows
+                .iter()
+                .any(|r| r.text.contains("Another tab is already using this address"))
+    );
+    first.wait("continued output", |app| counter(app) > before)?;
+    ensure!(first.app.tab_host() == Some("localhost"));
+    first.detach()?;
+    ensure!(first.app.tab_host().is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd (SHELLPORT_SGD overrides the local build)"]
+fn scrolling_resize_detach_and_resume() -> Result<()> {
+    let (_demo, target) = Demo::start(false, &["--rate", "120", "--burst", "1"])?;
+    let mut client = Client::connect(&target, false)?;
+    client.wait("scrolling output", |app| app.is_live() && counter(app) > 36)?;
+    let before = counter(&client.app);
+    client.app.resize(96, 24);
+    client.wait("resized image", |app| {
+        app.frame().cols == 96 && app.frame().rows.len() == 24 && counter(app) > before
+    })?;
+    let last = counter(&client.app);
+    client.detach()?;
+    drop(client);
+
+    let mut resumed = Client::connect(&target, true)?;
+    resumed.wait("same running generator", |app| {
+        app.is_live() && counter(app) > last
+    })?;
+    // A real key must reach the foreground PTY after reattachment.
+    // Ctrl-C interrupts the generator and closes this shell.
+    resumed.app.key(Key::Text("c".into()), true, false, false);
+    resumed.wait("generator exit", |app| {
+        !app.is_live()
+            && app
+                .frame()
+                .rows
+                .iter()
+                .any(|row| row.text.starts_with("Shell closed."))
+    })
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd (SHELLPORT_SGD overrides the local build)"]
+fn resize_without_a_new_repaint() -> Result<()> {
+    // After the first write, the generator sleeps for 32 seconds, longer
+    // than the wait deadline. Grow only the height to keep the serialized
+    // bytes identical. The ACK must wake the pane even with Current.
+    let (_demo, target) = Demo::start(false, &["--sparse", "--rate", "1", "--burst", "32"])?;
+    let mut client = Client::connect(&target, false)?;
+    client.wait("first burst", |app| app.is_live() && counter(app) == 32)?;
+    let first = client.app.frame().rows[0].clone();
+    assert!(!client.app.resize(120, 42));
+    assert_eq!(client.app.frame().rows.len(), 36);
+    client.wait("resize ACK on an idle screen", |app| {
+        app.is_live() && app.frame().cols == 120 && app.frame().rows.len() == 42
+    })?;
+    assert_eq!(counter(&client.app), 32);
+    assert!(Arc::ptr_eq(&first, &client.app.frame().rows[0]));
+    client.detach()
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd (SHELLPORT_SGD overrides the local build)"]
+fn clipboard_read_cannot_be_overtaken_by_enter() -> Result<()> {
+    // The PTY echoes input while the generator is asleep. Deliver the
+    // clipboard replies in reverse order and check the line at the server.
+    let (_demo, target) = Demo::start(false, &["--sparse", "--rate", "1", "--burst", "32"])?;
+    let mut client = Client::connect(&target, false)?;
+    client.wait("first burst", |app| app.is_live() && counter(app) == 32)?;
+    // The old clipboard callback arrives after the pane has been selected
+    // again. The server must see only the two new fragments, in queue order.
+    let stale = client.app.begin_paste().unwrap();
+    client
+        .app
+        .key(Key::Text("old-typeahead".into()), false, false, false);
+    client.app.set_window_focus(true, None, 0);
+    client.app.set_window_focus(false, Some(0), 0);
+    assert!(client.app.input_writer().is_none());
+    assert!(client.app.detach_handle().is_none());
+    assert!(client.app.begin_paste().is_none());
+    client.app.set_window_focus(true, Some(0), 0);
+    let first = client.app.begin_paste().unwrap();
+    let second = client.app.begin_paste().unwrap();
+    assert!(!client.app.finish_paste(stale, "stale"));
+    client.app.key(Key::Enter, false, false, false);
+    client.app.finish_paste(second, "second");
+    client.app.finish_paste(first, "first-");
+    client.wait("ordered PTY echo", |app| {
+        app.frame().rows[0].text.starts_with("first-second") && app.frame().cursor == Some((0, 1))
+    })?;
+    client.detach()
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd (SHELLPORT_SGD overrides the local build)"]
+fn sparse_update_retains_unchanged_rows() -> Result<()> {
+    sparse(false)
+}
+
+#[cfg(feature = "ml-kem")]
+#[test]
+#[ignore = "requires an sgd built with --features ml-kem"]
+fn hybrid_sparse_update() -> Result<()> {
+    sparse(true)
+}
+
+fn sparse(hybrid: bool) -> Result<()> {
+    let (_demo, target) = Demo::start(hybrid, &["--sparse", "--rate", "120", "--burst", "1"])?;
+    let mut client = Client::connect(&target, false)?;
+    client.wait("first sparse update", |app| {
+        app.is_live() && counter(app) > 0
+    })?;
+    let before = client.app.frame().rows.clone();
+    let first = counter(&client.app);
+    client.wait("later sparse update", |app| counter(app) > first)?;
+    let after = &client.app.frame().rows;
+    assert_eq!(before.len(), after.len());
+    assert!(before.len() > 1);
+    assert!(!Arc::ptr_eq(&before[0], &after[0]));
+    for (old, new) in before[1..].iter().zip(&after[1..]) {
+        assert!(Arc::ptr_eq(old, new));
+    }
+    client.detach()
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, SHELLPORT_SGD and SHELLPORT_SG"]
+fn inspect_without_collecting_or_replacing_the_terminal() -> Result<()> {
+    let (demo, target) = Demo::start(false, &["--jobs", "--burst", "1", "--rate", "20"])?;
+    let parse = |s: &str| {
+        Args::try_parse_from(std::iter::once("shellport").chain(s.split_ascii_whitespace()))
+    };
+    let mut args = parse(&target)?;
+    let (host, id, reader) = args.take_inspection().context("missing job")?;
+    ensure!(!reader);
+    let (tx, wake) = mpsc::sync_channel(1);
+    let mut terminal = Client {
+        app: Shellport::new(
+            args.clone(),
+            Arc::new(move || {
+                let _ = tx.try_send(());
+            }),
+        ),
+        wake,
+    };
+    terminal.wait("initial terminal", |p| counter(p) > 0)?;
+    let first = counter(&terminal.app);
+    let query =
+        |opts: &Args, shell: Option<&Shellport>, target: &str, reference: &str, reader: bool| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let endpoint = opts.jobs_at(shell, target.into())?;
+            let wake = Arc::new(move || {
+                let _ = tx.try_send(());
+            });
+            let pending = if reader {
+                endpoint
+                    .status(reference.parse().map_err(anyhow::Error::msg)?)?
+                    .refresh(wake)?
+            } else if reference.len() == 64 {
+                endpoint
+                    .lookup(reference.parse().map_err(anyhow::Error::msg)?)?
+                    .refresh(wake)?
+            } else {
+                endpoint
+                    .inspect(reference.parse().map_err(anyhow::Error::msg)?)?
+                    .refresh(wake)?
+            };
+            rx.recv_timeout(Duration::from_secs(35))?;
+            pending.poll().context("missing inspection result")?
+        };
+    // Even a query without a pane handle shares this launch's reservation.
+    // A server denial would be too late to protect the existing attachment.
+    let endpoint = args.target().unwrap();
+    for pane in [None, Some(&terminal.app)] {
+        let error = query(&args, pane, endpoint, &id, false)
+            .err()
+            .context("duplicate route")?;
+        ensure!(error.to_string().contains("already in use"));
+    }
+    let read = |opts: &Args, target: &str, reference: &str, reader: bool| {
+        query(opts, Some(&terminal.app), target, reference, reader)
+    };
+    let original = read(&args, &host, &id, false)?;
+    assert_eq!(original.job.to_string(), id);
+    assert_eq!(original.state, "In progress");
+    let streams = original.streams.unwrap();
+    for stream in &streams {
+        assert_eq!((stream.first, stream.sent), (0, 0));
+    }
+
+    // A --status invocation with the owner's key must still refuse an
+    // owner request, even if a caller passes the wrong profile to start().
+    let pairing = target.split_once(endpoint).context("missing pairing")?.0;
+    let mut restricted = parse(&format!("{pairing}--status {id} {host}"))?;
+    restricted
+        .take_inspection()
+        .context("missing restricted launch")?;
+    let error = read(&restricted, &host, &id, false)
+        .err()
+        .context("owner data released")?;
+    ensure!(error.to_string().contains("Status reader"));
+
+    // Status must succeed even without any owner credentials at the
+    // selected key path. A full inspect using that key must be denied.
+    let mut reader_args = parse(&demo.reader_args)?;
+    let (route, job, reader) = reader_args.take_inspection().context("missing reader")?;
+    assert!(reader && reader_args.target().is_none());
+    let summary = read(&reader_args, &route, &job, true)?;
+    assert_eq!(summary.state, "Dispatch possible");
+    assert_eq!(
+        summary.activity(),
+        Activity::reader(shellguard_protocol::jobs::Summary::DispatchPossible)
+    );
+    assert!(summary.streams.is_none());
+    // Independently exercise server denial with the reader's credentials
+    // in an unrestricted invocation, so a local check cannot mask a bug.
+    let reader_key = parse(&demo.reader_args.replace("--status", "--inspect"))?;
+    let denial = read(&reader_key, &route, &job, false)
+        .err()
+        .context("reader got owner data")?;
+    ensure!(denial.to_string() == "Access denied", "{denial}");
+
+    // A local owner can lend a summary handle without retaining an
+    // inspector in the recipient. Only the server's reader credential
+    // can satisfy it. The owner credential must never trigger a retry
+    // with Inspect, which would otherwise succeed on this job.
+    let attenuated = |opts: &Args| {
+        let handle = opts
+            .jobs_at(Some(&terminal.app), host.clone())?
+            .inspect(original.job)?
+            .status()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pending = handle.refresh(Arc::new(move || {
+            let _ = tx.try_send(());
+        }))?;
+        rx.recv_timeout(Duration::from_secs(35))?;
+        pending.poll().context("missing attenuated result")?
+    };
+    let rejection = attenuated(&args).err().context("owner fallback")?;
+    ensure!(rejection.to_string() == "Access denied", "{rejection}");
+    let limited = attenuated(&reader_key)?;
+    assert_eq!(limited.job, original.job);
+    assert_eq!(limited.state, summary.state);
+    assert!(limited.streams.is_none());
+
+    // Recover the reference from an operation. The command still owns
+    // the entire buffered prefix after the independent exchanges.
+    let result = read(&args, &host, &demo.operation, false)?;
+    assert_eq!(result.job, original.job);
+    let latest = result.streams.unwrap();
+    for (after, before) in latest.iter().zip(&streams) {
+        assert_eq!((after.first, after.sent), (0, 0));
+        assert!(after.end >= before.end);
+    }
+    terminal.wait("terminal progress", |p| counter(p) > first)?;
+    terminal.detach()
+}

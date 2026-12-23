@@ -1,0 +1,13 @@
+; Flag 0: cancelled. Word 0: original signed verb as in request.shk.
+; Word 1: Known (0), Status (1), Summary (2), Unknown (3), Unseen (4).
+; IDs: 0 requested job, 1 job carried by the reply.
+; Only Lookup can learn a new name. Known requires a fresh inspection.
+(and (not flag:0)
+  (or (and (eq.word word:0 const:2)
+        (or (eq.word word:1 const:0)
+            (or (eq.word word:1 const:3) (eq.word word:1 const:4))))
+    (or (and (eq.word word:0 const:3)
+          (or (eq.word word:1 const:3)
+              (and (eq.word word:1 const:1) (eq.id id:0 id:1))))
+        (and (eq.word word:0 const:4)
+          (and (eq.word word:1 const:2) (eq.id id:0 id:1))))))

@@ -1,0 +1,103 @@
+name: Local authorization
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Fetch pinned source revisions
+        run: |
+          git clone --no-checkout https://github.com/iqlusioninc/shellguard.git deps/shellguard
+          git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
+          git clone --no-checkout https://github.com/shikaku-lang/shikaku.git "$RUNNER_TEMP/shikaku"
+          git -C "$RUNNER_TEMP/shikaku" checkout --detach "$(cat policy/shikaku.rev)"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Install Lean
+        env:
+          SHA256: dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+        working-directory: ${{ runner.temp }}
+        run: |
+          version=4.37.1
+          archive="lean-$version-linux.tar.zst"
+          url="https://github.com/leanprover/lean4/releases/download/v$version"
+          curl --proto '=https' -fsSL --retry 3 "$url/$archive" -o "$archive"
+          echo "$SHA256  $archive" | sha256sum --check
+          tar --zstd -xf "$archive"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Recompile every source and compare bytecode and Rust
+        run: cargo run --locked --no-default-features --example policy -- check "$RUNNER_TEMP/shikaku"
+      - name: Install Kani and verify its bundle
+        env:
+          KANI_VERSION: '0.68.0'
+          KANI_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup set profile minimal
+          cargo install --locked --version "=$KANI_VERSION" kani-verifier
+          asset="kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION"
+          curl --proto '=https' -fsSL --retry 3 "$url/$asset" -o "$asset"
+          echo "$KANI_SHA256  $asset" | sha256sum --check
+          cargo-kani setup --use-local-bundle "$PWD/$asset"
+      - name: Check VM equivalence, local authority and reachability
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          cargo run --locked --no-default-features --example policy -- prove
+          git diff --exit-code -- Cargo.lock policy
+
+  application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.100.0'
+          components: rustfmt, clippy
+      - name: Fetch ShellGuard and check the build
+        run: |
+          git clone --no-checkout https://github.com/iqlusioninc/shellguard.git deps/shellguard
+          git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
+          cargo fmt --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo tree --locked --edges normal --all-features > "$RUNNER_TEMP/runtime.txt"
+          if grep -F 'shikaku v' "$RUNNER_TEMP/runtime.txt"; then
+            echo 'The Shikaku VM must stay out of application dependencies'
+            exit 1
+          fi
+      - name: Test the headless and Rune paths
+        run: |
+          cargo test --locked --no-default-features
+          cargo test --locked --all-features
+      - name: Exercise owner and reader credentials on real loopback listeners
+        run: |
+          cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin sgd --features ml-kem
+          cargo test --locked --all-features --test loopback -- --ignored

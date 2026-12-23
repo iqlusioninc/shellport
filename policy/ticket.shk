@@ -1,0 +1,19 @@
+// Authorize completing a reserved read, before validation or text retention.
+// This is separate from releasing paste bytes to the shell.
+struct Callback {
+    focused: bool,
+    same_interval: bool,
+    same_read: bool,
+}
+
+predicate ticket(c: Callback) {
+    require c.focused;
+    require c.same_interval;
+    require c.same_read;
+}
+
+entry ticket {
+    c.focused = flag:0;
+    c.same_interval = flag:1;
+    c.same_read = flag:2;
+}

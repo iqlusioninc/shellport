@@ -1,0 +1,4 @@
+; Flag 0: address already occupied. Flag 1: inspection.
+; Word 0: number of terminal lookups, including the resolving caller.
+; While a terminal is resolving, an inspection must wait.
+(and (not flag:0) (or (not flag:1) (eq.word word:0 const:0)))

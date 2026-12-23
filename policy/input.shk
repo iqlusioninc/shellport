@@ -1,0 +1,22 @@
+// New keystrokes and clipboard reads. Already queued input drains
+// independently, including after an explicit detach request.
+struct Pane {
+    terminal: bool,
+    focused: bool,
+    live: bool,
+    prompt: bool,
+}
+
+predicate input(p: Pane) {
+    require p.terminal;
+    require p.focused;
+    require p.live;
+    require !p.prompt;
+}
+
+entry input {
+    p.terminal = flag:0;
+    p.focused = flag:1;
+    p.live = flag:2;
+    p.prompt = flag:3;
+}

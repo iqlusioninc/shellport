@@ -1,0 +1,3 @@
+*.shk text eol=lf
+*.shkc binary
+policy/*.rs text eol=lf

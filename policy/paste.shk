@@ -1,0 +1,7 @@
+; After a ticket match and text validation, decide whether to release
+; the front paste. Flags: 0 focused, 1 decision pending, 2 bracketed,
+; 3 multiline, 4 fresh Ctrl-Y, 5 confirmation fits.
+; Once prompted, a mode change alone can never authorize release.
+(and flag:0
+  (or (and (not flag:1) (or flag:2 (not flag:3)))
+      (and flag:1 (and flag:4 flag:5))))
