@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::{
-    authority::{ObserverBinding, Permit},
+    authority::{Binding, Permit, TerminalSubject},
     discovery,
     routes::Routes,
     session::Options,
@@ -25,6 +25,8 @@ pub struct Args {
     // the first terminal exists. Cloning the launch settings shares it.
     #[arg(skip)]
     pub(crate) routes: Routes,
+    #[arg(skip)]
+    paired_subject: Option<std::sync::Arc<TerminalSubject>>,
     /// Hostname, IP, or bracketed IPv6 with optional UDP port.
     #[arg(value_name = "[USER@]HOST[:PORT]")]
     pub(crate) host: Option<String>,
@@ -268,7 +270,9 @@ impl Args {
             }
             None
         };
-        options.observer = Some(ObserverBinding::new(job, terminal).into());
+        options.binding.observer = Some(job);
+        options.binding.terminal_certificate = terminal;
+        options.binding.destination = Some(Default::default());
         Ok(options)
     }
 
@@ -279,6 +283,9 @@ impl Args {
     pub fn take_observer(&mut self) -> Option<crate::observe::JobObserver> {
         let job = self.observe?;
         let launch = self.launch();
+        if self.jobs_endpoint.is_some() {
+            self.paired_subject = Some(Default::default());
+        }
         let options = self.observer_options(job).ok();
         let host = self.jobs_endpoint.take().or_else(|| self.host.take())?;
         self.observer_identity = None;
@@ -362,7 +369,10 @@ impl Args {
             certificate: self.certificate.clone(),
             user: self.user.clone(),
             ml_kem: self.ml_kem,
-            observer: None,
+            binding: Binding {
+                terminal: self.paired_subject.clone(),
+                ..Binding::default()
+            },
         }
     }
 }

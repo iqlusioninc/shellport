@@ -6,10 +6,9 @@ use std::{
     env,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
-use crate::authority::{ObserverBinding, Permit, Signer};
+use crate::authority::{Binding, Permit, Signer};
 use anyhow::{Context, Result, bail, ensure};
 use shellguard::tokio::{Cancellation, Decision, Link, terminal};
 use shellguard_client::{activity::Activity, terminal::Record};
@@ -30,7 +29,7 @@ pub struct Options {
     pub certificate: Option<PathBuf>,
     pub user: Option<String>,
     pub ml_kem: bool,
-    pub(crate) observer: Option<Arc<ObserverBinding>>,
+    pub(crate) binding: Binding,
 }
 
 impl Options {
@@ -116,14 +115,7 @@ pub(crate) async fn connect(
     };
     ensure!(!user.is_empty(), "missing login name");
     let peer = keys::peer(&dir)?;
-    let signer = Signer::load(
-        &private,
-        &certificate,
-        user,
-        options.observer.as_deref(),
-        addr,
-        peer,
-    )?;
+    let signer = Signer::load(&private, &certificate, user, &options.binding, addr, peer)?;
 
     let socket = UdpSocket::bind(if addr.is_ipv4() {
         "0.0.0.0:0"

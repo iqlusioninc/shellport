@@ -310,6 +310,8 @@ impl Window {
         let Some(port) = self.ports[index].as_ref() else {
             return surface;
         };
+        let layout = port.surface();
+        let gesture = layout.clone();
         let (frame, highlight) = self.tools.screen(index, port.screen().frame());
         let (cw, ch) = metrics.cell();
         let rows = self.caches[index]
@@ -334,19 +336,21 @@ impl Window {
                         .visible_split()
                         .is_some_and(|s| s.panes.contains(&tab));
                 let (cols, rows) = state.metrics.grid_size(rect);
-                if visible {
-                    state.rects[index] = rect;
-                }
-                if !(visible
-                    && state.ports[index]
-                        .as_mut()
-                        .is_some_and(|p| p.resize_handle().resize(cols, rows)))
+                if visible
+                    && let Some(port) = &mut state.ports[index]
+                    && let Some(resize) = layout.resize(port)
                 {
-                    tx.live_only();
+                    state.rects[index] = rect;
+                    if resize.resize(cols, rows) {
+                        return;
+                    }
                 }
+                tx.live_only();
             })
             .on_drag(move |s: &mut Self, d: &mut Drag, tx: &mut Tx| {
-                ui::tools::drag(s, index, d, tx)
+                if s.ports[index].as_ref().is_some_and(|p| gesture.matches(p)) {
+                    ui::tools::drag(s, index, d, tx);
+                }
             })
             .child(terminal)
     }

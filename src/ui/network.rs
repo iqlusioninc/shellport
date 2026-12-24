@@ -4,6 +4,7 @@
 use super::{Tab, Window, button, code, gray, label, rule};
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, Waker, col, el, row};
 use shellport::network::{Lease, Operation, Powerbox, Running, State, Summary};
+use shellport::{Review, Revision};
 
 const SCROLL: &str = "network-details";
 
@@ -15,7 +16,7 @@ pub(crate) struct Panel {
     worker: Option<Running>,
     state: Option<State>,
     focused: bool,
-    revision: u64,
+    review: Review,
 }
 
 impl Panel {
@@ -29,7 +30,7 @@ impl Panel {
             worker: None,
             state: None,
             focused: false,
-            revision: 0,
+            review: Review::default(),
         }
     }
 
@@ -64,7 +65,7 @@ impl Panel {
     pub(crate) fn focus(&mut self, focused: bool) {
         if self.focused != focused {
             self.focused = focused;
-            self.revision += 1;
+            self.review.renew();
         }
     }
 
@@ -76,7 +77,7 @@ impl Panel {
             self.worker = None;
         }
         self.state = Some(state);
-        self.revision += 1;
+        self.review.renew();
     }
 
     pub(crate) fn poll(&mut self) -> bool {
@@ -109,7 +110,7 @@ impl Panel {
 
         // Changing duration is a local edit. Retire the previous button
         // path so a held click cannot approve a different duration.
-        let revision = self.revision;
+        let revision = self.review.revision();
         let choice = |lease: Lease| {
             button(
                 format!("{} s", lease.seconds(&self.info)),
@@ -120,7 +121,7 @@ impl Panel {
                         && panel.lease != lease
                     {
                         panel.lease = lease;
-                        panel.revision += 1;
+                        panel.review.renew();
                     }
                 },
             )
@@ -135,7 +136,7 @@ impl Panel {
     }
 
     fn control(&self) -> El {
-        let revision = self.revision;
+        let revision = self.review.revision();
         if self.offer.is_some() {
             let action = match self.info.operation {
                 Operation::Local { .. } => "Listen here",
@@ -147,7 +148,7 @@ impl Panel {
                 if let Some(panel) = current(w, revision)
                     && panel.offer.take().is_some()
                 {
-                    panel.revision += 1;
+                    panel.review.renew();
                     super::activity::refresh(w);
                 }
             });
@@ -240,7 +241,7 @@ impl Panel {
                 // Rune resolves a release by the held element's path.
                 // Retire the path itself along with the callback.
                 row()
-                    .key(format!("network-control-{}", self.revision))
+                    .key(format!("network-control-{}", self.review.revision()))
                     .w_full()
                     .items_center()
                     .gap(8.)
@@ -280,13 +281,16 @@ fn field(name: &'static str, value: impl Into<String>) -> El {
         .child(code(value).w(0.).min_w(0.).grow(1.).wrap_anywhere())
 }
 
-fn current(window: &mut Window, revision: u64) -> Option<&mut Panel> {
+fn current(window: &mut Window, revision: Revision) -> Option<&mut Panel> {
     let panel = window.network.as_mut()?;
-    (window.tab == Tab::Network
-        && window.active
-        && !window.tools.modal()
-        && panel.focused
-        && panel.revision == revision)
+    let focused =
+        window.tab == Tab::Network && window.active && !window.tools.modal() && panel.focused;
+    let live = panel.offer.is_some()
+        || (panel.worker.is_some()
+            && matches!(panel.state, Some(State::Running | State::Listening(_))));
+    panel
+        .review
+        .accepts(revision, focused, live)
         .then_some(panel)
 }
 
@@ -294,7 +298,7 @@ pub(crate) fn view(window: &Window) -> El {
     let Some(panel) = &window.network else {
         return el();
     };
-    rune::memo(SCROLL, panel.revision, || panel.body())
+    rune::memo(SCROLL, panel.review.revision(), || panel.body())
 }
 
 pub(crate) fn key(event: &KeyEvent, tx: &mut Tx) {

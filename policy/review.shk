@@ -1,0 +1,5 @@
+; A callback belongs to one uninterrupted local review of one object.
+; Flags: focused, live. Words: issued revision, current revision.
+; Zero means the allocator is exhausted.
+(and (and flag:0 flag:1)
+     (and (not (eq.word word:0 const:0)) (eq.word word:0 word:1)))

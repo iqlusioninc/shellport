@@ -63,7 +63,12 @@ policy!(sign, 7);
 policy!(focus, 8);
 policy!(ticket, 6);
 policy!(input, 9);
-policy!(paste, 16);
+policy!(paste, 14);
+policy!(review, 13);
+policy!(destination, 10);
+policy!(resolution, 6);
+#[cfg(any(feature = "network", test, kani))]
+policy!(lease, 10);
 policy!(reserve, 10);
 
 use crate::args::Launch;
@@ -71,13 +76,13 @@ use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
     Hash, SessionRequest,
     auth::Identity,
-    jobs::{JobRef, Reply, Request, State, Summary},
+    jobs::{JobRef, OperationId, Reply, Request, State, Summary},
 };
 use ssh_key::{Certificate, Fingerprint, HashAlg};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Copy)]
@@ -175,7 +180,7 @@ impl Launch {
 }
 
 pub(crate) enum Answer {
-    Follow(Permit),
+    Follow(Resolution),
     Owner(JobRef, State),
     Reader(JobRef, Summary),
     Gap([u64; 2]),
@@ -240,10 +245,16 @@ impl Permit {
             return None;
         }
         Some(match reply {
-            Reply::Known(job) => Answer::Follow(
-                self.launch
-                    .query(false, SessionRequest::Jobs(Request::Inspect(job)))?,
-            ),
+            Reply::Known(job) => {
+                let SessionRequest::Jobs(Request::Lookup(operation)) = self.request else {
+                    return None;
+                };
+                Answer::Follow(Resolution {
+                    operation,
+                    job,
+                    launch: self.launch,
+                })
+            }
             Reply::Status(job, state) => Answer::Owner(job, state),
             Reply::Summary(job, summary) => Answer::Reader(job, summary),
             Reply::ObserveGap(_, offsets) => Answer::Gap(offsets),
@@ -254,80 +265,151 @@ impl Permit {
     }
 }
 
-// A grant to skip missing bytes applies only to the original destination
-// and identity. Keep public metadata across logins, never an SSH private key.
-#[derive(PartialEq)]
-struct ObserverPeer {
+/// A relationship is established by an actual credential and listener.
+/// A name or path may stop resolving to the same relationship later.
+#[derive(Clone)]
+struct Peer {
     addr: SocketAddr,
     peer: Hash,
     user: String,
     subject: Fingerprint,
 }
 
-pub(crate) struct ObserverBinding {
-    job: JobRef,
-    terminal_certificate: Option<PathBuf>,
-    original: OnceLock<ObserverPeer>,
+#[derive(Default)]
+pub(crate) struct Destination {
+    peer: OnceLock<Peer>,
+    known: OnceLock<(OperationId, JobRef)>,
 }
 
-impl ObserverBinding {
-    pub(crate) fn new(job: JobRef, terminal_certificate: Option<PathBuf>) -> Self {
-        Self {
-            job,
-            terminal_certificate,
-            original: OnceLock::new(),
+/// A verified lookup supplies a candidate. It cannot be signed as an
+/// inspection until the original handle accepts that exact mapping.
+pub(crate) struct Resolution {
+    operation: OperationId,
+    job: JobRef,
+    launch: Launch,
+}
+
+impl Resolution {
+    fn permit(self, (op, job): (OperationId, JobRef)) -> Option<Permit> {
+        if !resolution::allowed(
+            [
+                self.operation.window == op.window,
+                self.operation.nonce == op.nonce,
+                self.job == job,
+            ],
+            [],
+            [],
+        ) {
+            return None;
         }
+        self.launch
+            .query(false, SessionRequest::Jobs(Request::Inspect(self.job)))
+    }
+}
+
+impl Destination {
+    fn follow(&self, next: Resolution) -> Option<Permit> {
+        let first = *self.known.get_or_init(|| (next.operation, next.job));
+        next.permit(first)
     }
 
-    fn check(
-        &self,
-        certificate: &Path,
-        user: &str,
-        addr: SocketAddr,
-        peer: Hash,
-    ) -> Result<JobRef> {
-        // The two listeners can authorize the same subject under different
-        // certificates. Check the public subjects, including copied keys.
-        // As with pairing files, we trust local files during a single load.
-        let subject = |path: &Path| -> Result<Fingerprint> {
-            Ok(Certificate::read_file(path)?
-                .public_key()
-                .fingerprint(HashAlg::Sha256))
+    fn check(&self, candidate: Peer, distinct: bool) -> Result<()> {
+        let approve = |original: &Peer| {
+            destination::allowed(
+                [
+                    original.addr == candidate.addr,
+                    original.peer == candidate.peer,
+                    original.user == candidate.user,
+                    original.subject == candidate.subject,
+                    distinct,
+                ],
+                [],
+                [],
+            )
         };
-        let key = subject(certificate)?;
-        if let Some(path) = &self.terminal_certificate {
-            ensure!(
-                subject(path).context("read terminal certificate")? != key,
-                "Terminal and observer require different SSH keys"
-            );
-        }
-        self.remember(ObserverPeer {
-            addr,
-            peer,
-            user: user.to_owned(),
-            subject: key,
-        })
+        // A refused role must never choose a destination. If two first
+        // logins race, compare both with the winner before releasing proof.
+        ensure!(
+            approve(&candidate),
+            "Terminal and observer require different SSH keys"
+        );
+        ensure!(
+            approve(self.peer.get_or_init(|| candidate.clone())),
+            "Job destination or identity changed. Review a new selection."
+        );
+        Ok(())
+    }
+}
+
+/// A paired launch shares exactly one reference to the terminal subject.
+/// Either worker may arrive first. Once set, rewriting a certificate path
+/// cannot make sibling roles using the same key appear independent.
+#[derive(Default)]
+pub(crate) struct TerminalSubject(OnceLock<Fingerprint>);
+
+impl TerminalSubject {
+    fn bind(&self, subject: Fingerprint) -> Result<()> {
+        ensure!(
+            *self.0.get_or_init(|| subject) == subject,
+            "Terminal identity changed"
+        );
+        Ok(())
     }
 
-    fn remember(&self, current: ObserverPeer) -> Result<JobRef> {
-        if let Err(again) = self.original.set(current) {
-            ensure!(
-                self.original.get() == Some(&again),
-                "Observer destination or identity changed. Start a new observation."
-            );
+    fn distinct(&self, path: &Path, observer: Fingerprint) -> Result<bool> {
+        if self.0.get().is_none() {
+            let cert = Certificate::read_file(path).context("read terminal certificate")?;
+            self.bind(cert.public_key().fingerprint(HashAlg::Sha256))?;
         }
-        Ok(self.job)
+        Ok(self.0.get().is_some_and(|key| *key != observer))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Binding {
+    pub(crate) observer: Option<JobRef>,
+    pub(crate) terminal_certificate: Option<PathBuf>,
+    pub(crate) terminal: Option<Arc<TerminalSubject>>,
+    pub(crate) destination: Option<Arc<Destination>>,
+}
+
+impl Binding {
+    fn check(&self, candidate: Peer) -> Result<()> {
+        let distinct = match (&self.terminal, &self.terminal_certificate, self.observer) {
+            (Some(pin), Some(path), Some(_)) => pin.distinct(path, candidate.subject)?,
+            (Some(pin), None, None) => {
+                pin.bind(candidate.subject)?;
+                true
+            }
+            (None, None, _) => true,
+            _ => anyhow::bail!("Incomplete credential binding"),
+        };
+        if let Some(destination) = &self.destination {
+            destination.check(candidate, distinct)?;
+        } else {
+            ensure!(self.observer.is_none(), "Missing observer destination");
+        }
+        Ok(())
     }
 }
 
 /// The rest of the app never gets an unrestricted identity from this loader.
 pub(crate) struct Signer {
     identity: Identity,
+    certificate: Vec<u8>,
+    destination: Option<Arc<Destination>>,
     user: String,
     observer_job: Option<JobRef>,
 }
 
 impl Signer {
+    pub(crate) fn follow(&self, next: Resolution) -> Result<Permit> {
+        self.destination
+            .as_ref()
+            .and_then(|d| d.follow(next))
+            .context("Operation resolved to a different job. Review a new selection.")
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the identity stays private to this signer"
@@ -336,18 +418,25 @@ impl Signer {
         private: &Path,
         certificate: &Path,
         user: String,
-        observer: Option<&ObserverBinding>,
+        binding: &Binding,
         addr: SocketAddr,
         peer: Hash,
     ) -> Result<Self> {
+        let reviewed =
+            Certificate::read_file(certificate).context("read OpenSSH user certificate")?;
         let identity = Identity::load(private, certificate)?;
-        let observer_job = observer
-            .map(|binding| binding.check(certificate, &user, addr, peer))
-            .transpose()?;
+        binding.check(Peer {
+            addr,
+            peer,
+            user: user.clone(),
+            subject: reviewed.public_key().fingerprint(HashAlg::Sha256),
+        })?;
         Ok(Self {
             identity,
+            certificate: reviewed.to_bytes()?,
+            destination: binding.destination.clone(),
             user,
-            observer_job,
+            observer_job: binding.observer,
         })
     }
 
@@ -365,10 +454,29 @@ impl Signer {
     ) -> Result<Vec<u8>> {
         permit
             .with_request(self.observer_job, candidate, cancelled, |request| {
-                self.identity.sign(binding, nonce, &self.user, request)
+                let proof = self.identity.sign(binding, nonce, &self.user, request)?;
+                ensure!(
+                    contains_certificate(&proof, &self.certificate),
+                    "The signing certificate changed while loading the identity"
+                );
+                Ok(proof)
             })
             .context("Cancelled or changed login request")?
     }
+}
+
+// V0.1 prefixes the proof with one SSH string containing the certificate.
+// Check the actual bytes leaving the signer, never a second path lookup.
+// A format change fails closed. ShellGuard verifies the entire proof.
+fn contains_certificate(proof: &[u8], reviewed: &[u8]) -> bool {
+    let Ok(length) = u32::try_from(reviewed.len()) else {
+        return false;
+    };
+    proof
+        .strip_prefix(&length.to_be_bytes())
+        .is_some_and(|rest| {
+            !reviewed.is_empty() && rest.len() > reviewed.len() && rest.starts_with(reviewed)
+        })
 }
 
 pub(crate) fn reserve(occupied: bool, inspection: bool, resolving: usize) -> bool {
@@ -378,16 +486,11 @@ pub(crate) fn reserve(occupied: bool, inspection: bool, resolving: usize) -> boo
 pub(crate) fn release_paste(
     focused: bool,
     pending: bool,
-    bracketed: bool,
     multiline: bool,
     confirmed: bool,
     visible: bool,
 ) -> bool {
-    paste::allowed(
-        [focused, pending, bracketed, multiline, confirmed, visible],
-        [],
-        [],
-    )
+    paste::allowed([focused, pending, multiline, confirmed, visible], [], [])
 }
 
 pub(crate) fn pane_focused(active: bool, selected: Option<usize>, pane: usize) -> bool {
@@ -400,4 +503,123 @@ pub(crate) fn pane_focused(active: bool, selected: Option<usize>, pane: usize) -
 
 pub(crate) fn accept_ticket(focused: bool, same_interval: bool, same_read: bool) -> bool {
     ticket::allowed([focused, same_interval, same_read], [], [])
+}
+
+/// The identity of one local decision. A retained GUI callback can
+/// compare it, but cannot obtain a signer, worker or job through it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Revision(u64);
+
+impl core::fmt::Display for Revision {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Owned by the chooser. Renew on replacement, focus changes or edits.
+/// Use the same revision in the rendered control path and the callback.
+/// A new chooser cannot restart an old chooser's counter.
+pub struct Review(Revision);
+
+fn successor(previous: u64) -> Option<u64> {
+    previous.checked_add(1)
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let id = LAST
+            .try_update(Relaxed, Relaxed, successor)
+            .ok()
+            .and_then(successor)
+            .unwrap_or(0);
+        Self(Revision(id))
+    }
+}
+
+impl Review {
+    /// Replace the decision, invalidating all outstanding callbacks.
+    pub fn renew(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Capture at render time. Never recreate this in the callback.
+    pub fn revision(&self) -> Revision {
+        self.0
+    }
+
+    /// The caller supplies current focus and availability at the effect.
+    pub fn accepts(&self, issued: Revision, focused: bool, live: bool) -> bool {
+        review::allowed([focused, live], [issued.0, self.0.0], [])
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn review_lifetime() {
+    let last: u64 = kani::any();
+    let prior = Revision(kani::any());
+    kani::assume(prior.0 <= last);
+    let [focused, live] = kani::any();
+    let current = Review(Revision(successor(last).unwrap_or_default()));
+    assert!(!current.accepts(prior, focused, live));
+    let released = current.accepts(current.revision(), focused, live);
+    assert_eq!(released, last != u64::MAX && live && focused);
+    kani::cover!(released, "fresh and focused");
+    kani::cover!(last != u64::MAX && !focused && live, "inactive");
+    kani::cover!(last != u64::MAX && focused && !live, "retired");
+    kani::cover!(last == u64::MAX && live && focused, "exhausted");
+}
+
+#[test]
+fn a_recreated_chooser_cannot_honor_the_previous_click() {
+    let mut a = Review::default();
+    let before = a.revision();
+    assert!(a.accepts(before, true, true));
+    assert!(!a.accepts(before, false, true));
+    assert!(!a.accepts(before, true, false));
+    a.renew();
+    assert!(!a.accepts(before, true, true));
+    assert!(!Review::default().accepts(before, true, true));
+}
+
+/// A launch consumes the remainder of its original lease. Use the
+/// more conservative clock. Never turn bad time into a fresh duration.
+#[cfg(any(feature = "network", test, kani))]
+pub(crate) fn remaining(limit: u64, elapsed: u64, wall: Option<u64>) -> Option<u64> {
+    let later = wall.unwrap_or_default();
+    if lease::allowed([wall.is_some()], [limit, elapsed, later], []) {
+        Some(limit - elapsed.max(later))
+    } else {
+        None
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn service_lifetime() {
+    let [limit, elapsed, wall] = kani::any();
+    let clock = kani::any::<bool>();
+    let left = remaining(limit, elapsed, clock.then_some(wall));
+    assert_eq!(left.is_some(), clock && elapsed < limit && wall < limit);
+    if let Some(left) = left {
+        assert!(left > 0 && left + elapsed.max(wall) == limit);
+    }
+    kani::cover!(left.is_some(), "in time");
+    kani::cover!(
+        !clock && elapsed < limit && wall < limit,
+        "clock unavailable"
+    );
+    kani::cover!(clock && elapsed == limit && wall < limit, "elapsed bound");
+    kani::cover!(clock && wall == limit && elapsed < limit, "wall bound");
+}
+
+#[test]
+fn both_clocks_bound_approval() {
+    assert_eq!(remaining(3, 1, Some(2)), Some(1));
+    assert_eq!(remaining(3, 2, Some(1)), Some(1));
+    assert_eq!(remaining(3, 0, None), None);
+    assert_eq!(remaining(3, 3, Some(1)), None);
+    assert_eq!(remaining(3, 1, Some(3)), None);
 }

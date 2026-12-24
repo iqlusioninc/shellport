@@ -14,6 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant, SystemTime},
 };
 
 pub use process::{Running, State};
@@ -271,6 +272,7 @@ impl Powerbox {
     pub fn grant(mut self, lease: Lease) -> Plan {
         self.summary.lease_seconds = lease.seconds(&self.summary);
         Plan {
+            approved: (Instant::now(), SystemTime::now()),
             summary: self.summary,
             routes: self.routes,
         }
@@ -292,11 +294,24 @@ impl Powerbox {
 /// }
 /// ```
 pub struct Plan {
+    approved: (Instant, SystemTime),
     summary: Summary,
     routes: Routes,
 }
 
 impl Plan {
+    // Charge retention by a caller and time waiting for a reservation.
+    // Clock failure or a backwards wall jump cannot extend the grant.
+    fn remaining(&self) -> Option<Duration> {
+        let nanos = |d: Duration| u64::try_from(d.as_nanos()).ok();
+        crate::authority::remaining(
+            nanos(Duration::from_secs(self.summary.lease_seconds))?,
+            nanos(self.approved.0.elapsed())?,
+            self.approved.1.elapsed().ok().and_then(nanos),
+        )
+        .map(Duration::from_nanos)
+    }
+
     pub fn summary(&self) -> &Summary {
         &self.summary
     }
@@ -329,6 +344,24 @@ mod tests {
         "build artifact",
     ];
     const FORWARD: [&str; 2] = ["-L", "127.0.0.1:0:127.0.0.1:3000"];
+
+    #[test]
+    fn a_held_plan_cannot_restart_the_lease() {
+        let mut args = Args::parse_from(SERVICE.into_iter().chain(FORWARD));
+        let mut plan = args.take_network().unwrap().grant(Lease::Short);
+        let start = plan.approved;
+        let limit = Duration::from_secs(30);
+        assert!(plan.remaining().unwrap() <= limit);
+        plan.approved.0 -= limit;
+        assert!(plan.remaining().is_none());
+        plan.approved = (start.0, start.1 - limit);
+        assert!(plan.remaining().is_none());
+        plan.approved = (start.0, start.1 + limit);
+        assert!(
+            plan.start(Arc::new(|| panic!("expired plan started")))
+                .is_err()
+        );
+    }
 
     #[test]
     fn one_plan_across_clones_cannot_grant_a_login() {

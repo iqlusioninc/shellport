@@ -294,7 +294,9 @@ signature and accepted reply is bound to its own request. See
 [local authority](policy/README.md) for the Shikaku policies and proofs.
 
 Each result shows the local receipt time. Press Refresh, F5, or Enter
-to request a new snapshot. Switching to Terminal cancels a pending query.
+to request a new snapshot. Refresh keeps the first resolved address, server
+key, account and SSH subject. Choose Edit to make a new selection after a
+change. Switching to Terminal cancels a pending query.
 Switching to Jobs cancels a pending terminal paste. The terminal stays
 connected and coalesces repaints while hidden.
 
@@ -403,6 +405,10 @@ explicit service key. Its certificate defaults to the key path followed by
 | `--upload files/report --bytes 4096` | Send a regular local file of exactly 4096 bytes. |
 | `--download files/report --bytes 4096` | Publish a new local file of exactly 4096 bytes. |
 
+Time spent waiting to start counts against the lease from approval.
+At expiry Shellport requests shutdown. If a file transfer ends without
+confirmation, check the destination before retrying.
+
 Both TCP endpoints use IPv4 loopback. Other processes on the listening
 host may connect. Protect the backend with application authentication.
 Choose a private, owned file directory separate from credentials. Keep
@@ -423,8 +429,8 @@ attachment. Later typing waits for it, even if clipboard reads finish
 out of order. Escape or loss of window focus cancels pending reads.
 Returning to the same tab cannot revive an earlier clipboard request.
 
-When the remote program has bracketed paste disabled, line breaks can
-submit commands. Shellport asks for **Ctrl-Y** to send such a paste.
+Line breaks can submit commands. Shellport always asks for **Ctrl-Y**
+to send a multiline paste, even if the peer enables bracketed paste.
 **Escape** cancels it. Check that the native window title says
 `Shellport - Local paste prompt` before confirming. A remote program can
 imitate the text in the grid. Treat pasted text as input to that program

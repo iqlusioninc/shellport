@@ -121,7 +121,7 @@ impl JobObserver {
             self.0
                 .options
                 .as_ref()
-                .is_some_and(|o| o.identity.is_some() && o.observer.is_some()),
+                .is_some_and(|o| o.identity.is_some() && o.binding.observer == Some(self.0.job)),
             "Specify one distinct observer credential"
         );
         Observation::start(self.0.clone(), wake, [None; 2])

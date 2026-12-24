@@ -72,6 +72,31 @@ public interfaces and borrow lifetimes. The clipboard proof varies focus
 independently of queue identity. See [the policy checks](../policy/README.md) for the
 assumptions about event delivery, identity, and the transport.
 
+## Local objects and pending work
+
+The window can reuse a tab number. A layout callback holds a weak reference
+to the actual screen mailbox. Exit replaces that mailbox and retires
+frozen tools. Old layout and pointer events cannot borrow the next pane.
+
+The [review rule](../policy/review.shk) checks focus, liveness and an
+exact revision. The chooser renews the revision when the choice changes.
+Rune can dispatch a release to a newly rendered handler. Include the revision
+in the control key as well as the handler so a held click cannot accept
+a different offer. A gap decision belongs to one exact pair of cursors.
+Stop belongs to the running object and survives routine output updates.
+The clipboard has its own read ticket. The peer can request bracketed
+encoding but has no say in whether a multiline paste needs confirmation.
+
+Refresh borrows the selected job or operation handle. An attenuated
+status handle shares the same [destination pin](../policy/destination.shk).
+Editing begins a new selection. The first login attempt that passes local
+checks pins the resolved address, paired key, account and SSH subject.
+Subsequent attempts reject changes even when the host text is identical.
+An operation handle pins its first authenticated [mapping](../policy/resolution.shk)
+before the follow-up inspection. Even if that inspection is lost, another
+`Known` cannot redirect its owner signature to a different job.
+A rejected attempt never falls back to a stronger role.
+
 ## One output observer
 
 The experimental jobs protocol has distinct status, observation, and
@@ -89,13 +114,14 @@ configured certificates before contacting the jobs listener. It has no
 need for the terminal private key. A repeated path, a symlink or a copy
 of the same key cannot provide an independent subject.
 
-The first observer login records the resolved socket address, paired
-server public key, account and observer subject. Subsequent logins from
-that handle must match. Renewal under the same SSH key is allowed.
-This check applies to a fresh login after a gap. It leaves roaming and
-rekeying on an existing attachment alone. The client trusts local
-configuration and stable files during loading. ShellGuard loads the
-identity and Shellport reads the public certificate separately.
+Observer reconnects use the same destination rule, including after a gap.
+The two workers also share one terminal subject pin. Whichever worker
+reads the terminal certificate first establishes that subject. Later
+path replacement cannot make one key count as two. Before releasing a
+login proof Shellport checks that its V0.1 certificate bytes equal the
+certificate used for local checks. This guards proof release, after
+local signing. Renewal under the same SSH key remains possible on a
+new login. Roaming and transport rekey keep the current attachment.
 
 Observation admits only the designated observer slot. Its mailbox holds
 one recent pair of plain text tails with independent byte counts. Neither
@@ -143,6 +169,14 @@ directory and a single leaf for `cap-async`. A blocking disk task can
 write private staging bytes. The adapter retains the final publication
 decision and checks the stream and grant again before committing. The
 path was a local choice and never travels in the service request.
+
+The [lease](../policy/lease.shk) begins when the user approves the plan.
+Check monotonic and wall elapsed time before launching and again before
+writing the start byte. A timer withdraws the pipe at the remaining
+monotonic deadline. Stop uses the same revocation path. The worker also
+enforces its own limits. These checks assume a trusted installation and
+stable service configuration, credentials and local files until opened.
+The approval selects paths. It does not hold those files open.
 
 One byte on the private pipe starts the child. Closing the pipe requests
 shutdown through the adapter's signal handler. The child imposes a short

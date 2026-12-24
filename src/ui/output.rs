@@ -4,6 +4,7 @@
 use super::{Tab, Window, button, code, gray, label, rule};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, Waker, col, el, row};
 use shellport::observe::{JobObserver, Observation, Snapshot, State};
+use shellport::{Review, Revision};
 
 const STREAMS: [&str; 2] = ["Stdout", "Stderr"];
 const SCROLL: &str = "output-scroll";
@@ -14,7 +15,9 @@ pub(crate) struct Panel {
     pending: Option<JobObserver>,
     reader: Option<Observation>,
     snapshot: Snapshot,
-    revision: u64,
+    review: Review,
+    stop_review: Review,
+    focused: bool,
     stream: usize,
 }
 
@@ -41,7 +44,9 @@ impl Panel {
             pending: Some(observer),
             reader: None,
             snapshot: blank(State::Connecting),
-            revision: 0,
+            review: Review::default(),
+            stop_review: Review::default(),
+            focused: false,
             stream: 0,
         }
     }
@@ -77,6 +82,14 @@ impl Panel {
         )
     }
 
+    pub(crate) fn focus(&mut self, focused: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.stop_review.renew();
+            self.review.renew();
+        }
+    }
+
     pub(crate) fn start(&mut self, wake: Waker) {
         if let Some(observer) = self.pending.take() {
             match observer.start(wake) {
@@ -94,7 +107,7 @@ impl Panel {
             self.reader = None;
         }
         self.snapshot = snapshot;
-        self.revision += 1;
+        self.review.renew();
     }
 
     pub(crate) fn poll(&mut self) -> bool {
@@ -113,18 +126,23 @@ impl Panel {
         self.replace(blank(State::Stopped));
     }
 
-    fn current_gap(&self, revision: u64) -> bool {
+    fn current_gap(&self, revision: Revision) -> bool {
         // A second gap could report the same offsets. Authorize only the
         // snapshot whose button was pressed, even across retained callbacks.
-        self.revision == revision && matches!(self.snapshot.state, State::Gap(_))
+        self.review.accepts(
+            revision,
+            self.focused,
+            matches!(self.snapshot.state, State::Gap(_)),
+        )
     }
 
-    fn resume(&mut self, revision: u64, tx: &mut Tx) {
+    fn resume(&mut self, revision: Revision, tx: &mut Tx) {
         if self.current_gap(revision)
             && let Some(reader) = &mut self.reader
         {
             tx.clear_text_selection();
             tx.scroll_to_bottom_instant(SCROLL);
+            self.stop_review.renew();
             let next = match reader.resume() {
                 Ok(()) => State::Connecting,
                 Err(error) => State::Failed(error.to_string()),
@@ -188,13 +206,26 @@ impl Panel {
             )
             .child(el().grow(1.));
         if self.reader.is_some() || self.pending.is_some() {
-            header = header.child(button("Stop watching", false, |w, tx| {
-                if let Some(panel) = focused(w) {
-                    tx.clear_text_selection();
-                    panel.stop();
-                    super::activity::refresh(w);
-                }
-            }));
+            // The stop control belongs to the observation, independently
+            // of the snapshots streaming through it.
+            let stop = self.stop_review.revision();
+            header = header.key(format!("stop-observing-{stop}")).child(button(
+                "Stop watching",
+                false,
+                move |w, tx| {
+                    if let Some(panel) = focused(w)
+                        && panel.stop_review.accepts(
+                            stop,
+                            panel.focused,
+                            panel.pending.is_some() || panel.reader.is_some(),
+                        )
+                    {
+                        tx.clear_text_selection();
+                        panel.stop();
+                        super::activity::refresh(w);
+                    }
+                },
+            ));
         }
 
         let mut status = label(self.description(), 13., 550., 188);
@@ -228,7 +259,7 @@ impl Panel {
                 chrome = chrome.child(label(message, 13., 450., 212).w_full().wrap_anywhere());
             }
             State::Gap([stdout, stderr]) => {
-                let revision = self.revision;
+                let revision = self.review.revision();
                 let notice = format!(
                     "Earlier output is unavailable. Clear this view and resume at stdout byte {stdout} and stderr byte {stderr}?"
                 );
@@ -293,9 +324,11 @@ pub(crate) fn view(window: &Window) -> El {
     };
     // The neighboring terminal can update at frame rate. Retain the log
     // and its text layout until its own snapshot or selected stream changes.
-    rune::memo("output-panel", (panel.revision, panel.stream), || {
-        panel.body()
-    })
+    rune::memo(
+        "output-panel",
+        (panel.review.revision(), panel.stream),
+        || panel.body(),
+    )
 }
 
 pub(crate) fn key(window: &mut Window, event: &KeyEvent, tx: &mut Tx) {
@@ -342,16 +375,21 @@ mod tests {
         assert_eq!(panel.host(), "host:7000");
         assert_eq!(panel.reference(), JOB);
         assert!(!panel.ready());
+        panel.focus(true);
         let gap = blank(State::Gap([25, 63]));
         panel.replace(gap.clone());
-        let approval = panel.revision;
+        let approval = panel.review.revision();
         assert!(panel.current_gap(approval) && panel.attention());
+        panel.focus(false);
+        panel.focus(true);
+        assert!(!panel.current_gap(approval));
+        let approval = panel.review.revision();
         panel.replace(blank(State::Connecting));
         panel.replace(gap);
         assert!(!panel.current_gap(approval));
-        assert!(panel.current_gap(panel.revision));
+        assert!(panel.current_gap(panel.review.revision()));
         panel.stop();
-        assert!(!panel.current_gap(panel.revision));
+        assert!(!panel.current_gap(panel.review.revision()));
         assert!(panel.ready() && !panel.attention());
     }
 

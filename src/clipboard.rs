@@ -139,7 +139,6 @@ impl Shellport {
             && authority::release_paste(
                 self.focused,
                 true,
-                self.display.modes.paste,
                 text.multiline(),
                 ctrl_y,
                 confirmation(self.size).is_some(),
@@ -170,7 +169,6 @@ impl Shellport {
                     if authority::release_paste(
                         self.focused,
                         connection.prompt.is_some(),
-                        bracketed,
                         text.multiline(),
                         false,
                         false,
@@ -333,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn line_breaks_require_explicit_consent_without_bracketing() {
+    fn line_breaks_require_explicit_consent_in_both_modes() {
         let (mut app, mut rx) = pane();
         let pending = app.begin_paste().unwrap();
         app.key(Key::Enter, false, false, false);
@@ -348,7 +346,9 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(app.frame().rows[0].text.starts_with("prompt"));
         app.display.modes.paste = true;
-        assert!(!app.paste("one\ntwo"));
+        assert!(app.paste("one\ntwo"));
+        assert!(rx.try_recv().is_err());
+        assert!(app.key(Key::Text("y".into()), true, false, false));
         keys(&mut rx, b"\x1b[200~one\rtwo\x1b[201~");
     }
 

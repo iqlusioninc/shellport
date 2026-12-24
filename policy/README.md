@@ -37,7 +37,11 @@ of the returned job on the same link. A job reference alone grants nothing.
 | [focus.shk](focus.shk) | Give focus to the selected terminal only while the native window is active. Jobs selects no terminal. |
 | [ticket.shk](ticket.shk) | Accept clipboard text only for the current focus interval and the exact reserved read. |
 | [input.shk](input.shk) | Accept new keys and paste reads on a focused live terminal with no prompt. |
-| [paste.shk](paste.shk) | Release a validated paste after a ticket match. Once prompted, require a visible confirmation and Ctrl-Y even if the remote mode changes. |
+| [paste.shk](paste.shk) | Require visible local confirmation and Ctrl-Y for line breaks, regardless of peer mode. |
+| [review.shk](review.shk) | Accept a callback only for the current nonzero revision of a focused, live choice. |
+| [destination.shk](destination.shk) | Keep a handle bound to its address, paired key, account and subject. Require separate subjects for paired roles. |
+| [resolution.shk](resolution.shk) | Require an unchanged operation window, nonce and resolved job before authorizing another inspection. |
+| [lease.shk](lease.shk) | Admit a service start only within the original budget on both clocks. |
 | [reserve.shk](reserve.shk) | Reject a duplicate listener and defer inspection while terminal addresses are resolving. The check and insert share one lock. |
 
 A single-destination `--inspect` consumes that destination. An owner can
@@ -55,21 +59,21 @@ function. Shellport includes the checked-in Rust. Ordinary builds need
 neither Lean nor a runtime policy loader. The VM is a test and Kani
 dependency only. CI checks the normal dependency graph.
 
-1. Recompile all eight sources in a temporary directory. Compare both
+1. Recompile all twelve sources in a temporary directory. Compare both
    artifacts byte for byte, so editing generated Rust alone fails.
 2. For each fixed program, validate the bytecode and run the Rust VM
    under Kani. Compare its result to the compiled Rust function for
    arbitrary flags, full-width words and 128-bit IDs. A VM error fails
-   the proof. The VM loop bounds are one more than the instruction
-   counts. Kani checks unwinding assertions.
+   the proof. The VM bounds allow one more iteration than each program's
+   instruction count. Kani checks unwinding assertions.
 3. [Independent Rust assertions](../src/authority/proofs.rs) check the
    production adapters against the expected behavior. A shared mistake
    in the two implementations or a misplaced fact can pass step 2 and
    still fail here. A counter at the signing callback checks that rejection
    causes zero calls. The reply proof checks the actual returned variant
    and any follow-up permit.
-4. [The runner](../examples/policy.rs) requires all 18 named harnesses to
-   succeed and all 69 cover properties to be reachable, with counts checked
+4. [The runner](../examples/policy.rs) requires all 25 named harnesses to
+   succeed and all 89 cover properties to be reachable, with counts checked
    per harness. [Clippy](../clippy.toml) restricts raw identity loading,
    signing and login construction to the reviewed entry points. Rust tests
    exercise the parser, tabs, unsupported operations, clipboard queues,
@@ -103,6 +107,17 @@ focus bit. It verifies the acceptance decision before retaining text.
 The unwind bound is six with unwinding assertions enabled. The harness
 models sequential UI operations. It assumes no concurrent reference-count
 updates. It does not establish the correctness of OS focus delivery.
+
+`review_lifetime` considers any previously issued revision at or below
+the high-water mark. It checks replacement, focus, retirement and counter
+exhaustion. It assumes serialized allocation. `service_lifetime` checks
+strict expiry on either clock and the exact remaining duration.
+`stable_resolution` checks the job authorized after an authenticated
+lookup against arbitrary original and candidate operation and job IDs.
+The VM receives boolean equality results for the mapping, address
+and key. Rust tests supply real
+destination changes, retained callbacks and certificate substitutions.
+The proofs do not model file system races or the OS scheduler.
 
 The Rune regression switches from Jobs to Terminal during a blur. The
 loopback tests check the bytes echoed by a PTY after a stale completion

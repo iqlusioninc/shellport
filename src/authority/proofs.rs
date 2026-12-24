@@ -222,6 +222,10 @@ fn disclosure() {
             let Some(Answer::Follow(next)) = answer else {
                 panic!("missing follow-up")
             };
+            let Request::Lookup(op) = request else {
+                unreachable!()
+            };
+            let next = next.permit((op, job)).unwrap();
             assert!(matches!(next.request(), Jobs(Request::Inspect(id)) if id == job));
             assert!(next.answer(Reply::Known(wanted), false).is_none());
         }
@@ -317,22 +321,22 @@ fn observer_limits() {
 #[kani::proof]
 fn input_and_paste() {
     let (launch, _, _, shell, _) = intent();
-    let [focused, live, prompt, bracketed, multiline, ctrl_y, visible] = kani::any();
+    let [focused, live, prompt, multiline, ctrl_y, visible] = kani::any();
     let accept = launch.permits_input(focused, live, prompt);
     assert_eq!(accept, focused && live && shell && !prompt);
-    let release = release_paste(focused, prompt, bracketed, multiline, ctrl_y, visible);
-    let automatic = bracketed || !multiline;
+    let release = release_paste(focused, prompt, multiline, ctrl_y, visible);
+    let automatic = !multiline;
     assert_eq!(
         release,
         focused && if prompt { ctrl_y && visible } else { automatic }
     );
     kani::cover!(accept, "live key");
     kani::cover!(release && prompt, "confirmed");
-    kani::cover!(release && !prompt && multiline, "bracketed multiline");
     kani::cover!(
-        !release && focused && prompt && bracketed && !ctrl_y,
-        "mode change after prompt"
+        !release && focused && !prompt && multiline,
+        "multiline held"
     );
+    kani::cover!(!release && focused && prompt && !ctrl_y, "no consent");
 }
 
 #[kani::proof]
@@ -375,5 +379,38 @@ fn selected_pane_only() {
     kani::cover!(
         active && selected == Some(other) && other != pane,
         "background terminal"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(18)]
+fn stable_resolution() {
+    let pinned = operation();
+    let first = JobRef(kani::any());
+    let candidate = operation();
+    let job = JobRef(kani::any());
+    let launch = Launch::symbolic([false; 5]);
+    let answer = launch
+        .query(false, Jobs(Request::Lookup(candidate)))
+        .unwrap()
+        .answer(Reply::Known(job), false);
+    let Some(Answer::Follow(next)) = answer else {
+        panic!("missing lookup result")
+    };
+    let permit = next.permit((pinned, first));
+    let same = pinned == candidate && first == job;
+    assert_eq!(permit.is_some(), same);
+    if let Some(p) = permit {
+        assert!(matches!(p.request(), Jobs(Request::Inspect(id)) if id == first));
+    }
+    kani::cover!(same, "same operation and job");
+    kani::cover!(pinned == candidate && first != job, "replacement job");
+    kani::cover!(
+        pinned.window != candidate.window && first == job,
+        "replacement window"
+    );
+    kani::cover!(
+        pinned.window == candidate.window && pinned.nonce != candidate.nonce && first == job,
+        "replacement operation"
     );
 }

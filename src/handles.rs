@@ -6,6 +6,24 @@
 use crate::{Deferred, Frame, INPUT_LIMIT, Input, Key, Page, Shellport};
 use std::sync::{Arc, Weak};
 
+/// A retained layout or pointer callback may outlive its tab. The weak
+/// reference designates the exact mailbox without keeping its screen alive.
+/// A tab number or a fresh connection to the same host cannot replace it.
+#[derive(Clone)]
+pub struct Surface(Weak<std::sync::Mutex<crate::Mailbox>>);
+
+impl Surface {
+    /// Only the original pane can still be the recipient.
+    pub fn matches(&self, pane: &Shellport) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&pane.latest.slot))
+    }
+
+    /// Resolve at the last possible moment, with no second index lookup.
+    pub fn resize<'a>(&self, pane: &'a mut Shellport) -> Option<ResizeHandle<'a>> {
+        self.matches(pane).then_some(ResizeHandle(pane))
+    }
+}
+
 /// Read one displayed frame, including a local prompt when present.
 ///
 /// ```compile_fail
@@ -70,6 +88,11 @@ impl Focus {
 }
 
 impl Shellport {
+    /// Capture while rendering this connection, before registering callbacks.
+    pub fn surface(&self) -> Surface {
+        Surface(Arc::downgrade(&self.latest.slot))
+    }
+
     /// Lend the renderer just the visible image.
     pub fn screen(&self) -> ScreenReader<'_> {
         ScreenReader(self.frame())

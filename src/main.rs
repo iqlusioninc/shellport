@@ -154,6 +154,10 @@ impl Window {
     // The native window owns focus even when no terminal view is mounted.
     // A selection alone cannot reactivate a pane after deactivation.
     fn sync_focus(&mut self) {
+        self.jobs.leave_review();
+        if let Some(panel) = &mut self.output {
+            panel.focus(self.active && self.tab == Tab::Output && !self.tools.modal());
+        }
         #[cfg(feature = "network")]
         if let Some(panel) = &mut self.network {
             panel.focus(self.active && self.tab == Tab::Network && !self.tools.modal());
@@ -279,6 +283,11 @@ impl Window {
         }
         if before != port.window_title() {
             tx.set_title(port.window_title());
+        }
+        if live && !port.is_live() && self.tools.reviewing() {
+            self.tools.clear();
+            self.sync_focus();
+            tx.settle();
         }
         result
     }
@@ -775,6 +784,28 @@ mod tests {
         assert_eq!(rt.presented("pane").unwrap().1, 1.);
         assert!(rt.find("inspector").is_none());
         assert_eq!(grid_size(rt.presented("pane").unwrap().0), (120, 36));
+    }
+
+    #[test]
+    fn a_held_inspection_cannot_cross_focus_intervals() {
+        let mut rt = window(&["shellport"]);
+        click(&mut rt, "Jobs");
+        // A fresh click on the empty form produces a local error. No
+        // request can reach a remote listener in this test.
+        rt.state.wake = Some(Arc::new(|| {}));
+        let (x, y) = rt.find("Inspect job").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(1. / 60.);
+        rt.window_focus(false);
+        rt.frame(1. / 60.);
+        rt.window_focus(true);
+        rt.frame(1. / 60.);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        assert!(rt.state.jobs.editing());
+        click(&mut rt, "Inspect job");
+        assert!(!rt.state.jobs.editing());
+        assert!(rt.find("error").is_some());
     }
 
     #[test]

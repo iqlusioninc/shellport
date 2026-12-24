@@ -1,0 +1,4 @@
+; A delayed network launch spends time from the original approval.
+; Flag 0 means both clocks were readable and moved forwards.
+; Words: granted nanoseconds, monotonic elapsed, wall elapsed.
+(and flag:0 (and (lt word:1 word:0) (lt word:2 word:0)))

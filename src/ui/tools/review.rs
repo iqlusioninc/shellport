@@ -5,11 +5,11 @@
 use super::{Tab, Tools, Window, advance, close, edit, modified, transition};
 use crate::ui::{BAR, gray, label};
 use rune::{Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Tx, el, row};
+use shellport::Review as Visit;
 use shellport::{Frame, Selection};
-use std::rc::Rc;
 
 pub(crate) struct Review {
-    visit: Rc<()>,
+    visit: Visit,
     pub(super) index: usize,
     pub(super) frame: Frame,
     query: Option<String>,
@@ -35,7 +35,7 @@ fn begin(state: &mut Window, index: usize, query: Option<String>, tx: &mut Tx) {
     transition(
         state,
         Tools::Review(Review {
-            visit: Rc::default(),
+            visit: Visit::default(),
             index,
             frame,
             query,
@@ -88,6 +88,7 @@ pub(crate) fn drag(state: &mut Window, index: usize, d: &mut Drag, tx: &mut Tx) 
     } else {
         frame.selection((x, y), end)
     };
+    review.visit.renew();
     review.hits.clear();
     review.hits.extend(selection);
     tx.instant();
@@ -114,12 +115,14 @@ pub(super) fn key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) {
     };
     let Some(query) = &mut view.query else { return };
     if matches!(event.key, Key::Enter | Key::Down | Key::Up) {
+        view.visit.renew();
         advance(
             &mut view.pos,
             view.hits.len(),
             event.mods.shift || event.key == Key::Up,
         );
     } else if edit(query, event) {
+        view.visit.renew();
         view.hits = view.frame.find(query);
         view.pos = 0;
     }
@@ -132,7 +135,7 @@ pub(crate) fn review_bar(state: &Window, cx: &mut Cx<Window>) -> El {
     };
     let insets = cx.chrome_insets();
     let action = |title: &'static str, handle: fn(&mut Window, &mut Tx)| {
-        let visit = view.visit.clone();
+        let visit = view.visit.revision();
         el().key(format!("review-{title}"))
             .role("button")
             .label(title)
@@ -144,13 +147,14 @@ pub(crate) fn review_bar(state: &Window, cx: &mut Cx<Window>) -> El {
             .center()
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut Window, tx: &mut Tx| {
-                if s.active && matches!(&s.tools, Tools::Review(v) if Rc::ptr_eq(&v.visit,&visit)) {
+                if matches!(&s.tools, Tools::Review(v) if v.visit.accepts(visit, s.active, s.tab == Tab::Terminal(v.index))) {
                     handle(s, tx);
                 }
             })
             .child(label(title, 12., 500., 230))
     };
     let mut bar = row()
+        .key(format!("screen-review-{}", view.visit.revision()))
         .w_full()
         .h(BAR)
         .fill(gray(31))

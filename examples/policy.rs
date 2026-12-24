@@ -5,15 +5,27 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
 
-const POLICIES: [&str; 8] = [
-    "request", "reply", "sign", "input", "paste", "reserve", "focus", "ticket",
+const POLICIES: [&str; 12] = [
+    "request",
+    "reply",
+    "sign",
+    "input",
+    "paste",
+    "reserve",
+    "focus",
+    "ticket",
+    "review",
+    "lease",
+    "destination",
+    "resolution",
 ];
-const GATES: [(&str, u64); 8] = [
+const GATES: [(&str, u64); 9] = [
     ("observer_limits", 8),
     ("launch_limits", 6),
     ("job_signature", 7),
     ("shell_signature", 6),
     ("disclosure", 7),
+    ("stable_resolution", 4),
     ("input_and_paste", 4),
     ("listener_exclusion", 3),
     ("selected_pane_only", 4),
@@ -108,6 +120,8 @@ fn check_report(report: &Value) -> Result<()> {
     }
     expected.insert("clipboard::ticket_uses_both_identities".to_owned(), 5);
     expected.insert("observe::gap_is_monotone".to_owned(), 3);
+    expected.insert("authority::review_lifetime".to_owned(), 4);
+    expected.insert("authority::service_lifetime".to_owned(), 4);
     let total = expected.len();
     let covers = expected.values().sum::<u64>();
     let summary = &report["verification_results"]["summary"];

@@ -9,7 +9,7 @@ mod discovery;
 mod display;
 mod handles;
 mod input;
-pub use handles::{DetachHandle, InputWriter, ResizeHandle, ScreenReader};
+pub use handles::{DetachHandle, InputWriter, ResizeHandle, ScreenReader, Surface};
 pub mod jobs;
 #[cfg(feature = "network")]
 pub mod network;
@@ -20,6 +20,7 @@ mod session;
 mod validate;
 
 pub use args::Args;
+pub use authority::{Review, Revision};
 pub use clipboard::PasteRequest;
 pub use display::{CellStyle, Frame, Glyph, Row, Selection, StyleRun};
 pub use input::Key;
@@ -460,7 +461,7 @@ impl Shellport {
                 return activity_changed || (changed && !self.paste_prompt_visible());
             }
             Some(Update::Notice(message)) => {
-                self.connection = None;
+                self.reset();
                 self.page = Page::Notice(message);
             }
         }
@@ -751,7 +752,11 @@ mod tests {
             page: Page::Discovering,
         };
         let retired = port.latest.clone();
+        let old = port.surface();
+        assert!(old.resize(&mut port).is_some());
         port.reset();
+        assert!(!old.matches(&port));
+        assert!(old.resize(&mut port).is_none());
         retired.session((80, 10))(Event::Activity(Activity::interactive())).unwrap();
         assert_eq!(port.activity(), None);
         assert!(!port.poll_activity());

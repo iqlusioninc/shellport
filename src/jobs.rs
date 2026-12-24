@@ -262,10 +262,12 @@ impl Args {
             !host.is_empty() && host.len() <= 512 && host.chars().all(|c| c.is_ascii_graphic()),
             "Enter a jobs endpoint"
         );
+        let mut options = self.options();
+        options.binding.destination = Some(Default::default());
         Ok(JobsEndpoint(Target {
             launch: self.launch(),
             routes: shell.map_or(self, |app| &app.args).routes.clone(),
-            options: self.options(),
+            options,
             port: self.port,
             host,
         }))
@@ -328,7 +330,7 @@ impl JobInspection {
 
 impl OperationInspection {
     /// Resolve again on each explicit refresh. Only a verified reply can
-    /// issue the follow-up permit for this exchange.
+    /// issue the follow-up permit for the originally resolved job.
     pub fn refresh(&self, wake: Wake) -> Result<Inspection> {
         self.0
             .start(Query::Lookup(self.1).authorize(self.0.launch, false)?, wake)
@@ -399,7 +401,7 @@ async fn inspect(
                 {
                     // A lookup supplies a name only. Sign the newly
                     // authorized inspection on the same link.
-                    Answer::Follow(next) => permit = next,
+                    Answer::Follow(next) => permit = signer.follow(next)?,
                     answer => return Snapshot::from_answer(answer),
                 }
             }
@@ -445,6 +447,10 @@ mod tests {
         let args = Args::parse_from(["shellport"]);
         let owner = args.jobs_at(None, "build".into())?.inspect(JOB)?;
         let reader = owner.status()?;
+        assert!(std::sync::Arc::ptr_eq(
+            reader.0.options.binding.destination.as_ref().unwrap(),
+            owner.0.options.binding.destination.as_ref().unwrap(),
+        ));
         assert_eq!(reader.0.host, "build");
         assert_eq!(reader.1, JOB);
         assert_eq!(owner.1, JOB);
