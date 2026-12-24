@@ -25,7 +25,19 @@ A split puts two existing views on screen. Expanding one leaves the other
 connected. Resizing sends geometry to each visible terminal. At most one
 terminal receives keys, and only in an active window. Switching views,
 opening a tool, or losing focus retires pending paste decisions. A delayed
-clipboard read cannot send input to a different attachment.
+clipboard read cannot send input to a different attachment. Bracketed
+paste affects encoding. Only the local user may approve line breaks.
+
+**Authority follows object identity. Resolve names at admission, retain
+authority on the selected object, and make destruction revoke outstanding
+access. Reusing a name must never resurrect authority.**
+
+A layout callback borrows one surface weakly. A chooser owns one
+`Review` and gives callbacks its current revision. Focus changes and
+edits retire the revision. A granted handle has a separate lifetime.
+For example, switching panes cancels an uncommitted click while an
+approved transfer can continue until completion, Stop or its deadline.
+Closing a pane cannot retract bytes already delivered to a peer.
 
 **Actions** filters a finite set of local choices. **Activity** helps the
 user return to a pane that needs attention. A PTY can report a question

@@ -1,0 +1,25 @@
+// Pins belong to a reusable target. Signing and returning the result
+// each require the same facts. No caller can select a replacement.
+struct Destination {
+    address: bool,
+    peer: bool,
+    account: bool,
+    subject: bool,
+    separate_roles: bool,
+}
+
+predicate allowed_target(d: Destination) {
+    require d.address;
+    require d.peer;
+    require d.account;
+    require d.subject;
+    require d.separate_roles;
+}
+
+entry allowed_target {
+    d.address = flag:0;
+    d.peer = flag:1;
+    d.account = flag:2;
+    d.subject = flag:3;
+    d.separate_roles = flag:4;
+}

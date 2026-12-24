@@ -12,8 +12,8 @@ use rune::{
     text_input,
 };
 use shellport::{
-    Shellport,
-    jobs::{Inspection, Snapshot},
+    Args, Review, Revision, Shellport,
+    jobs::{Inspection, JobInspection, JobStatus, OperationInspection, Snapshot},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -302,7 +302,17 @@ enum View {
     Result(Snapshot, String),
 }
 
+// Keep the attenuated object across Refresh. Only Edit can return to
+// name selection. A failed request never promotes a reader to an owner.
+enum Selected {
+    Reader(JobStatus),
+    Owner(JobInspection),
+    Operation(OperationInspection),
+}
+
 pub(super) struct Jobs {
+    review: Review,
+    selected: Option<Selected>,
     endpoint: TextEdit,
     reference: TextEdit,
     pub reader: bool,
@@ -315,12 +325,43 @@ impl Jobs {
         let initial = request.is_some();
         let (host, id, reader) = request.unwrap_or_default();
         Self {
+            review: Review::default(),
+            selected: None,
             endpoint: TextEdit::new(host),
             reference: TextEdit::new(id),
             reader,
             initial,
             view: View::Edit,
         }
+    }
+
+    pub fn leave_review(&mut self) {
+        self.review.renew();
+    }
+
+    fn refresh(&mut self, args: &Args, wake: rune::Waker) -> anyhow::Result<Inspection> {
+        if self.selected.is_none() {
+            let endpoint = args.jobs_at(None, self.endpoint.text.trim().to_owned())?;
+            let id = self.reference.text.trim();
+            self.selected = Some(if self.reader {
+                Selected::Reader(endpoint.status(id.parse().map_err(anyhow::Error::msg)?)?)
+            } else if id.len() == 64 {
+                Selected::Operation(endpoint.lookup(id.parse().map_err(anyhow::Error::msg)?)?)
+            } else {
+                Selected::Owner(endpoint.inspect(id.parse().map_err(anyhow::Error::msg)?)?)
+            });
+        }
+        match self.selected.as_ref().unwrap() {
+            Selected::Reader(status) => status.refresh(wake),
+            Selected::Owner(job) => job.refresh(wake),
+            Selected::Operation(op) => op.refresh(wake),
+        }
+    }
+
+    fn edit(&mut self) {
+        self.review.renew();
+        self.selected = None;
+        self.view = View::Edit;
     }
 
     pub fn editing(&self) -> bool {
@@ -333,7 +374,7 @@ impl Jobs {
 
     pub fn cancel(&mut self) {
         if !self.ready() {
-            self.view = View::Edit;
+            self.edit();
         }
     }
 
@@ -344,6 +385,7 @@ impl Jobs {
         let Some(result) = pending.poll() else {
             return false;
         };
+        self.review.renew();
         self.view = match result {
             Ok(snapshot) => {
                 // Show receipt time explicitly. An exact retry can recover
@@ -378,6 +420,14 @@ impl Window {
         }
     }
 
+    fn current_inspection(&self, ticket: Revision) -> bool {
+        self.jobs.review.accepts(
+            ticket,
+            self.active && self.tab == Tab::Jobs && !self.tools.modal(),
+            self.jobs.ready(),
+        )
+    }
+
     pub(super) fn inspect(&mut self) {
         if self.tab != Tab::Jobs || !self.jobs.ready() {
             return;
@@ -385,26 +435,11 @@ impl Window {
         let Some(wake) = &self.wake else {
             return;
         };
-        let jobs = &self.jobs;
-        let request = self
-            .args
-            .jobs_at(None, jobs.endpoint.text.trim().to_owned())
-            .and_then(|endpoint| {
-                let reference = jobs.reference.text.trim();
-                if jobs.reader {
-                    endpoint
-                        .status(reference.parse().map_err(anyhow::Error::msg)?)?
-                        .refresh(wake.clone())
-                } else if reference.len() == 64 {
-                    endpoint
-                        .lookup(reference.parse().map_err(anyhow::Error::msg)?)?
-                        .refresh(wake.clone())
-                } else {
-                    endpoint
-                        .inspect(reference.parse().map_err(anyhow::Error::msg)?)?
-                        .refresh(wake.clone())
-                }
-            });
+        if self.jobs.editing() {
+            self.jobs.selected = None;
+        }
+        self.jobs.review.renew();
+        let request = self.jobs.refresh(&self.args, wake.clone());
         self.jobs.view = match request {
             Ok(pending) => View::Waiting(pending),
             Err(error) => View::Error(error.to_string()),
@@ -440,6 +475,17 @@ fn rule() -> El {
 }
 
 fn form(jobs: &Jobs) -> El {
+    let ticket = jobs.review.revision();
+    // Rune may borrow an editor to synchronize focus or selection without
+    // changing its text. Bind submission to actual edits and this visit.
+    let host = jobs.endpoint.content_revision();
+    let id = jobs.reference.content_revision();
+    let editing = move |s: &Window| s.current_inspection(ticket) && s.jobs.editing();
+    let same = move |s: &Window| {
+        editing(s)
+            && host == s.jobs.endpoint.content_revision()
+            && id == s.jobs.reference.content_revision()
+    };
     let field = |value: &TextEdit, title: &'static str, hint: &'static str| {
         text_input(value, TextStyle::new(14., 400.).mono())
             .key(title)
@@ -460,8 +506,12 @@ fn form(jobs: &Jobs) -> El {
         .child(label("Jobs endpoint", 13., 550., 206))
         .child(
             field(&jobs.endpoint, "endpoint", "user@host:port")
-                .on_edit(|s: &mut Window| &mut s.jobs.endpoint)
-                .on_submit(|_: &mut Window, tx| tx.focus("reference", true)),
+                .on_edit_opt(move |s: &mut Window| editing(s).then_some(&mut s.jobs.endpoint))
+                .on_submit(move |s: &mut Window, tx| {
+                    if same(s) {
+                        tx.focus("reference", true);
+                    }
+                }),
         )
         .child(el().h(6.))
         .child(label(
@@ -484,8 +534,11 @@ fn form(jobs: &Jobs) -> El {
                     "32 or 64 lowercase hex digits"
                 },
             )
-            .on_edit(|s: &mut Window| &mut s.jobs.reference)
-            .on_submit(|s: &mut Window, tx| {
+            .on_edit_opt(move |s: &mut Window| editing(s).then_some(&mut s.jobs.reference))
+            .on_submit(move |s: &mut Window, tx| {
+                if !same(s) {
+                    return;
+                }
                 tx.instant();
                 tx.blur();
                 s.inspect();
@@ -497,6 +550,7 @@ fn form(jobs: &Jobs) -> El {
                 .w_full()
                 .items_center()
                 .gap(12.)
+                .key(format!("inspect-{ticket}-{host}-{id}"))
                 .child(button(
                     if jobs.reader {
                         "Check status"
@@ -504,9 +558,11 @@ fn form(jobs: &Jobs) -> El {
                         "Inspect job"
                     },
                     true,
-                    |s, tx| {
-                        tx.blur();
-                        s.inspect();
+                    move |s, tx| {
+                        if same(s) {
+                            tx.blur();
+                            s.inspect();
+                        }
                     },
                 ))
                 .child(label("Use a dedicated sgd --jobs listener.", 13., 400., 160).shrink()),
@@ -625,22 +681,38 @@ pub(super) fn inspector(jobs: &Jobs) -> El {
             _ => label("Requesting a snapshot...", 14., 450., 198).key("waiting"),
         };
         let mut actions = row().w_full().items_center().gap(10.);
+        let ticket = jobs.review.revision();
+        actions = actions.key(format!("job-actions-{ticket}"));
         if jobs.ready() {
             actions = actions
-                .child(button("Refresh", true, |s, _| s.inspect()))
-                .child(button("Edit", false, |s, tx| {
-                    s.jobs.view = View::Edit;
-                    tx.focus("reference", true);
+                .child(button("Refresh", true, move |s, _| {
+                    if s.current_inspection(ticket) {
+                        s.inspect();
+                    }
+                }))
+                .child(button("Edit", false, move |s, tx| {
+                    if s.current_inspection(ticket) {
+                        s.jobs.edit();
+                        tx.focus("reference", true);
+                    }
                 }));
         } else {
-            actions = actions.child(button("Cancel", false, |s, _| s.jobs.cancel()));
+            actions = actions.child(button("Cancel", false, move |s, _| {
+                if s.jobs.review.accepts(
+                    ticket,
+                    s.active && s.tab == Tab::Jobs && !s.tools.modal(),
+                    !s.jobs.ready(),
+                ) {
+                    s.jobs.cancel();
+                }
+            }));
         }
         body = body
             .child(facts.key("target"))
             .child(rule().key("before-result"))
             .child(result)
             .child(rule().key("before-actions"))
-            .child(actions.key("actions"));
+            .child(actions);
     }
     col()
         .key("inspector")

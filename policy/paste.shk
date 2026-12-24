@@ -1,7 +1,6 @@
-; After a ticket match and text validation, decide whether to release
-; the front paste. Flags: 0 focused, 1 decision pending, 2 bracketed,
-; 3 multiline, 4 fresh Ctrl-Y, 5 confirmation fits.
-; Once prompted, a mode change alone can never authorize release.
+; Release one validated paste. Flags: 0 focused, 1 decision pending,
+; 2 contains a line break, 3 fresh Ctrl-Y, 4 confirmation fits.
+; Bracketed paste is chosen by the remote program. It affects only encoding.
 (and flag:0
-  (or (and (not flag:1) (or flag:2 (not flag:3)))
-      (and flag:1 (and flag:4 flag:5))))
+  (or (and (not flag:1) (not flag:2))
+      (and flag:1 (and flag:3 flag:4))))

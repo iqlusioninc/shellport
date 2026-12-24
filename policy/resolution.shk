@@ -1,0 +1,18 @@
+// A verified lookup can only repeat the mapping pinned on first use.
+struct Resolution {
+    same_window: bool,
+    same_nonce: bool,
+    same_job: bool,
+}
+
+predicate may_inspect(r: Resolution) {
+    require r.same_window;
+    require r.same_nonce;
+    require r.same_job;
+}
+
+entry may_inspect {
+    r.same_window = flag:0;
+    r.same_nonce = flag:1;
+    r.same_job = flag:2;
+}

@@ -4,14 +4,14 @@
 
 use super::{Operation, Plan, Summary};
 use crate::{Wake, routes::Routes, session};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use shellguard::tokio::Cancellation;
 use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     process::{ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
 };
 
@@ -48,14 +48,18 @@ impl Running {
     }
 
     pub fn stop(&mut self) {
-        let mut slot = self.slot.lock().unwrap();
-        if !slot.stop.is_cancelled() {
-            self.routes.cancel(&slot.stop);
-        }
-        slot.pipe = None;
-        if matches!(slot.pending, Some(State::Listening(_))) {
-            slot.pending = None;
-        }
+        revoke(&self.slot, &self.routes);
+    }
+}
+
+fn revoke(slot: &Mutex<Slot>, routes: &Routes) {
+    let mut slot = slot.lock().unwrap();
+    if !slot.stop.is_cancelled() {
+        routes.cancel(&slot.stop);
+    }
+    slot.pipe = None;
+    if matches!(slot.pending, Some(State::Listening(_))) {
+        slot.pending = None;
     }
 }
 
@@ -71,16 +75,35 @@ pub(super) fn start(plan: Plan, wake: Wake) -> Result<Running> {
 }
 
 fn launch(plan: Plan, wake: Wake, helper: &Path) -> Result<Running> {
+    plan.remaining().context("Service approval expired")?;
     let slot = Arc::new(Mutex::new(Slot::default()));
     let control = Running {
         slot: slot.clone(),
         routes: plan.routes.clone(),
     };
+    // The child has its own service deadline. Independently withdraw
+    // its start/liveness pipe at the chooser's original deadline, even
+    // if the UI or the supervisor is blocked. Never retain a process ID.
+    let (done, complete) = mpsc::channel::<()>();
+    let watch = slot.clone();
+    let routes = plan.routes.clone();
+    let deadline =
+        std::time::Instant::now() + plan.remaining().context("Service approval expired")?;
+    thread::Builder::new()
+        .name("network-lease".into())
+        .spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                complete.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                revoke(&watch, &routes);
+            }
+        })?;
     let command = command(&plan.summary, helper);
     thread::Builder::new()
         .name("network".into())
         .spawn(move || {
             let result = supervise(plan, command, &slot, &wake);
+            drop(done);
             let mut state = slot.lock().unwrap();
             state.pipe = None;
             state.pending = Some(result);
@@ -151,7 +174,7 @@ fn supervise(plan: Plan, mut command: Command, slot: &Mutex<Slot>, wake: &Wake) 
     };
     // Stop may have won just as the last DNS lookup finished. Avoid
     // spawning in that case, then check again before starting any work.
-    if stop.is_cancelled() {
+    if stop.is_cancelled() || plan.remaining().is_none() {
         return State::Stopped;
     }
     let Ok(mut child) = command.spawn() else {
@@ -162,7 +185,7 @@ fn supervise(plan: Plan, mut command: Command, slot: &Mutex<Slot>, wake: &Wake) 
     let started = {
         let mut state = slot.lock().unwrap();
         let mut pipe = child.stdin.take().unwrap();
-        if !stop.is_cancelled() && pipe.write_all(b"1").is_ok() {
+        if !stop.is_cancelled() && plan.remaining().is_some() && pipe.write_all(b"1").is_ok() {
             state.pipe = Some(pipe);
             true
         } else {
@@ -271,6 +294,15 @@ mod tests {
 
     #[test]
     fn stop_during_terminal_lookup_retires_the_pending_launch() -> Result<()> {
+        pending_launch(true)
+    }
+
+    #[test]
+    fn lease_expiry_wakes_a_blocked_launch_before_the_lookup_returns() -> Result<()> {
+        pending_launch(false)
+    }
+
+    fn pending_launch(explicit_stop: bool) -> Result<()> {
         use clap::Parser;
         use std::{sync::mpsc, time::Duration};
 
@@ -284,6 +316,8 @@ mod tests {
             "/private/service/key",
             "--name",
             "demo",
+            "--lease-seconds",
+            if explicit_stop { "30" } else { "1" },
             "-L",
             "127.0.0.1:0:127.0.0.1:3000",
         ]);
@@ -297,8 +331,13 @@ mod tests {
             let _ = tx.send(());
         });
         let mut running = launch(plan, wake, Path::new(""))?;
-        running.stop();
-        rx.recv_timeout(Duration::from_secs(2))?;
+        if explicit_stop {
+            running.stop();
+        }
+        // Keep the resolution outstanding throughout the wait. The
+        // lookup's own ten-second timeout must never be what wakes us.
+        rx.recv_timeout(Duration::from_secs(5))?;
+        assert!(running.slot.lock().unwrap().stop.is_cancelled());
         assert_eq!(running.poll(), Some(State::Stopped));
         Ok(())
     }

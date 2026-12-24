@@ -15,6 +15,16 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
 
 **Shellport mediates delegation. ShellGuard enforces the resulting authority.**
 
+- **Authority follows object identity. Resolve names at admission, retain
+  authority on the selected object, and make destruction revoke outstanding
+  access. Reusing a name must never resurrect authority.**
+- Carry the selected handle to the effect. Revoke pending callbacks on
+  replacement, blur and changes to the choice. Bind both the rendered key
+  and its handler to the original review. Never look up a replacement by
+  tab index, path, label or job number. Test reuse of the same name.
+- Centralize decisions in the authority module. Check each Shikaku rule
+  against the generated Rust and test the caller that supplies its facts.
+  Keep revocation and comparison next to the effect.
 - The powerbox is the trusted UI where the user chooses who may do what,
   to which object, and for how long. Bind the choice to the reviewed peer,
   account, credential, operation, and limits. Give the recipient only the

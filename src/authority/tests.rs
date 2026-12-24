@@ -127,36 +127,38 @@ fn no_surface_can_authorize_other_wire_operations() {
 }
 
 #[test]
-fn a_new_observer_login_cannot_replace_the_first_binding() {
-    let job = JobRef([7; 16]);
-    let binding = ObserverBinding::new(job, None);
-    let first = || ObserverPeer {
+fn refreshing_an_inspection_or_observer_preserves_the_first_binding() {
+    let binding = Destination::default();
+    let first = || Peer {
         addr: "127.0.0.1:51822".parse().unwrap(),
         peer: [4; 32],
         user: "builder".to_owned(),
         subject: Fingerprint::Sha256([5; 32]),
     };
-    assert_eq!(binding.remember(first()).unwrap(), job);
+    assert!(binding.check(first(), false).is_err());
+    assert!(binding.peer.get().is_none());
+    binding.check(first(), true).unwrap();
     for changed in [
-        ObserverPeer {
+        Peer {
             addr: "127.0.0.1:51821".parse().unwrap(),
             ..first()
         },
-        ObserverPeer {
+        Peer {
             peer: [6; 32],
             ..first()
         },
-        ObserverPeer {
+        Peer {
             user: "other".to_owned(),
             ..first()
         },
-        ObserverPeer {
+        Peer {
             subject: Fingerprint::Sha256([7; 32]),
             ..first()
         },
     ] {
-        assert!(binding.remember(changed).is_err());
-        assert_eq!(binding.remember(first()).unwrap(), job);
+        assert!(binding.check(changed, true).is_err());
+        assert!(binding.check(first(), false).is_err());
+        binding.check(first(), true).unwrap();
     }
 }
 
@@ -211,4 +213,70 @@ fn observer_permission_binds_job_and_both_cursors() {
             .is_none()
     );
     assert!(permit().answer(Reply::Known(job), false).is_none());
+}
+
+#[test]
+fn paired_role_uses_the_original_subject_after_path_replacement() {
+    let pin = TerminalSubject::default();
+    let subject = Fingerprint::Sha256([1; 32]);
+    let other = Fingerprint::Sha256([2; 32]);
+    pin.bind(subject).unwrap();
+    assert!(pin.bind(other).is_err());
+    let removed = std::path::Path::new("no-longer-present");
+    assert!(!pin.distinct(removed, subject).unwrap());
+    assert!(pin.distinct(removed, other).unwrap());
+}
+
+#[test]
+fn proof_must_contain_the_reviewed_certificate() {
+    let proof = b"\x00\x00\x00\x03abcproof";
+    assert!(contains_certificate(proof, b"abc"));
+    for changed in [&b""[..], b"ab", b"abb", b"abcp"] {
+        assert!(!contains_certificate(proof, changed));
+    }
+    for n in 0..=7 {
+        assert!(!contains_certificate(&proof[..n], b"abc"));
+    }
+}
+
+#[test]
+fn refresh_cannot_retarget_an_operation_after_a_lost_inspection() {
+    let launch = Args::parse_from(["shellport"]).launch();
+    let first = OperationId {
+        window: [7; 16],
+        nonce: [8; 16],
+    };
+    let job = JobRef([1; 16]);
+    let dest = Destination::default();
+    let lookup = |op, id| {
+        let p = launch.query(false, Jobs(Request::Lookup(op))).unwrap();
+        let Some(Answer::Follow(next)) = p.answer(Reply::Known(id), false) else {
+            panic!("lookup refused")
+        };
+        dest.follow(next).map(|p| p.request())
+    };
+    let approved = Some(Jobs(Request::Inspect(job)));
+    assert_eq!(lookup(first, job), approved);
+    assert_eq!(lookup(first, JobRef([2; 16])), None);
+    assert_eq!(
+        lookup(
+            OperationId {
+                window: [9; 16],
+                ..first
+            },
+            job
+        ),
+        None
+    );
+    assert_eq!(
+        lookup(
+            OperationId {
+                nonce: [9; 16],
+                ..first
+            },
+            job
+        ),
+        None
+    );
+    assert_eq!(lookup(first, job), approved);
 }

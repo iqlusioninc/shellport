@@ -5,7 +5,7 @@
 use super::{Tab, Tools, Window, advance, close, edit, review};
 use crate::ui::{activity, gray, label};
 use rune::{Color, Cursor, El, Key, KeyEvent, Tx, col, el, row};
-use std::rc::Rc;
+use shellport::Review as Visit;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Action {
@@ -67,7 +67,7 @@ struct Item {
 }
 
 pub(crate) struct Palette {
-    visit: Rc<()>,
+    visit: Visit,
     query: String,
     items: Vec<Item>,
     pos: usize,
@@ -209,7 +209,7 @@ impl Palette {
         add("Reset zoom".into(), Action::Zoom(0), "15 pt".into());
         Self {
             items,
-            visit: Rc::default(),
+            visit: Visit::default(),
             query: String::new(),
             pos: 0,
         }
@@ -248,7 +248,7 @@ pub(super) fn key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) {
         }
         _ if edit(&mut menu.query, event) => {
             menu.pos = 0;
-            menu.visit = Rc::default();
+            menu.visit.renew();
         }
         _ => (),
     }
@@ -303,11 +303,11 @@ pub(crate) fn palette(state: &Window, (width, height): (f32, f32)) -> Option<El>
         .child(el().h(1.).w_full().fill(gray(64)));
     for (i, item) in hits.iter().enumerate().skip(start).take(capacity) {
         let action = item.action;
-        let visit = menu.visit.clone();
+        let visit = menu.visit.revision();
         let current = menu.pos == i;
         card = card.child(
             row()
-                .key(format!("action-{i}"))
+                .key(format!("action-{i}-{visit}"))
                 .w_full()
                 .h(34.)
                 .radius(5.)
@@ -319,8 +319,7 @@ pub(crate) fn palette(state: &Window, (width, height): (f32, f32)) -> Option<El>
                 .role("button")
                 .label(item.name.clone())
                 .on_press(move |s: &mut Window, tx: &mut Tx| {
-                    if s.active
-                        && matches!(&s.tools,Tools::Actions(m) if Rc::ptr_eq(&visit,&m.visit))
+                    if matches!(&s.tools,Tools::Actions(m) if m.visit.accepts(visit, s.active, true))
                     {
                         close(s, tx);
                         action.run(s, tx);
