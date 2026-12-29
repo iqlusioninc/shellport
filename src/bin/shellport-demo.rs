@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use shellguard_protocol::{account, keys};
+use shellguard_protocol::{account, history::MAX_LINES, keys};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 #[derive(Parser)]
@@ -32,12 +32,15 @@ struct Args {
     /// Also start a dedicated jobs listener and a bounded sample command.
     #[arg(long)]
     jobs: bool,
+    /// Start an empty jobs listener for one reviewed command from Shellport.
+    #[arg(long, conflicts_with = "jobs")]
+    empty_jobs: bool,
     /// Open a shell and a separate, read-only view of the sample output.
     #[arg(long, requires = "jobs")]
     watch: bool,
     /// Review a single sample download beside the scrolling shell.
     #[cfg(feature = "network")]
-    #[arg(long, conflicts_with = "jobs")]
+    #[arg(long, conflicts_with_all = ["jobs", "empty_jobs"])]
     network: bool,
     /// Client used only to submit the disposable sample.
     #[arg(long, env = "SHELLPORT_SG", default_value = "sg")]
@@ -51,6 +54,9 @@ struct Args {
     /// UDP port. By default the OS assigns a free port.
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Retain primary-screen rows on the shell listener for scrollback tests.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=i64::from(MAX_LINES)))]
+    scrollback_lines: Option<u16>,
     /// Listener lifetime in seconds, including time spent waiting for login.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..=600))]
     seconds: u32,
@@ -122,7 +128,7 @@ fn keygen(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn pair(client: &Path, host: &Path, jobs: bool) -> Result<()> {
+fn pair(client: &Path, host: &Path, readers: bool) -> Result<()> {
     for (dir, key) in [(client, "id_ed25519"), (host, "user_ca")] {
         keys::init(dir)?;
         keygen(dir, &["-t", "ed25519", "-N", "", "-f", key])?;
@@ -147,7 +153,7 @@ fn pair(client: &Path, host: &Path, jobs: bool) -> Result<()> {
             "id_ed25519.pub",
         ],
     )?;
-    if jobs {
+    if readers {
         // A lifecycle query and a live output stream require different
         // principals. The fixture exercises both with independent keys.
         for (file, role) in [("reader", "status"), ("observer", "observe")] {
@@ -198,19 +204,21 @@ fn start(args: &Args, host: &Path, client: &Path, jobs: bool) -> Result<(Listene
                 .context("missing fingerprint")?
                 .to_owned())
         };
-        command.args([
-            "--jobs",
-            "--job-owner",
-            &pin("id_ed25519.pub")?,
-            "--status-reader",
-            &pin("reader.pub")?,
-            "--status-seconds",
-            "600",
-            "--output-observer",
-            &pin("observer.pub")?,
-            "--observe-seconds",
-            "600",
-        ]);
+        command.args(["--jobs", "--job-owner", &pin("id_ed25519.pub")?]);
+        if args.jobs {
+            command.args([
+                "--status-reader",
+                &pin("reader.pub")?,
+                "--status-seconds",
+                "600",
+                "--output-observer",
+                &pin("observer.pub")?,
+                "--observe-seconds",
+                "600",
+            ]);
+        }
+    } else if let Some(lines) = args.scrollback_lines {
+        command.arg("--scrollback-lines").arg(lines.to_string());
     }
     let server = Listener(
         command
@@ -417,7 +425,11 @@ fn main() -> Result<()> {
         .then(|| download(&args, &root, &mut target))
         .transpose()?;
     let mut jobs = None;
-    if args.jobs {
+    if args.empty_jobs {
+        let (listener, addr) = start(&args, &host, &client, true)?;
+        println!("Jobs endpoint: {addr}");
+        jobs = Some(listener);
+    } else if args.jobs {
         let (listener, addr) = start(&args, &host, &client, true)?;
         let job = submit(&args, &client, addr)?;
         println!("Reader: {switch}--config-dir {dir} -i {dir}/reader --status {job} {addr}");

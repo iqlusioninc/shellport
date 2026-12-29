@@ -75,6 +75,7 @@ impl Shellport {
         if !self.permits_input() {
             return None;
         }
+        self.scrollback_to(0);
         let connection = self.connection.as_mut()?;
         if connection.deferred.len() == INPUT_LIMIT {
             self.overload();
@@ -192,15 +193,16 @@ impl Shellport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Args, Latest, Page};
     use clap::Parser;
     use tokio::sync::mpsc::{Receiver, channel};
 
-    fn pane() -> (Shellport, Receiver<Input>) {
+    pub(crate) fn pane() -> (Shellport, Receiver<Input>) {
         let (send, rx) = channel(INPUT_LIMIT);
         let connection = Connection {
+            viewport: Default::default(),
             tab_host: Some("example".into()),
             tab_destination: Some("example".into()),
             focus: Default::default(),

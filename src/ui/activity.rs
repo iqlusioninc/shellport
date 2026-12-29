@@ -101,6 +101,7 @@ const ATTENTION: usize = 4;
 pub(crate) struct Board {
     demo: Vec<Run>,
     notices: Vec<inbox::Notice>,
+    fresh: bool,
     filter: usize,
     selection: Option<Open>,
     // A tab slot can be reused after leaving Activity. An old pointer
@@ -114,6 +115,7 @@ impl Board {
         Self {
             demo: if demo { examples() } else { Vec::new() },
             notices: Vec::new(),
+            fresh: false,
             filter: 0,
             selection: None,
             visit: Rc::default(),
@@ -811,6 +813,27 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
         title = title
             .child(el().grow(1.))
             .child(label("Demo data", 13., 500., 190));
+    } else if let Some((action, problem)) = window.alerts.control() {
+        let visit = board.visit.clone();
+        let mut alerts = col()
+            .gap(5.)
+            .child(super::button(action, false, move |w, _| {
+                if focused(w)
+                    && Rc::ptr_eq(&visit, &w.activity.visit)
+                    && w.alerts.control() == Some((action, problem))
+                {
+                    w.activity.retire_selection();
+                    w.alerts.toggle();
+                }
+            }));
+        if let Some(problem) = problem {
+            alerts = alerts.child(label(problem, 12., 500., 194).truncate_middle());
+        }
+        title = if available >= 320. {
+            title.child(el().grow(1.)).child(alerts)
+        } else {
+            col().gap(10.).w_full().child(title).child(alerts)
+        };
     }
     let content = match board.detail {
         Some((i, n)) => detail(board, i, n, available),

@@ -8,12 +8,15 @@ mod clipboard;
 mod discovery;
 mod display;
 mod handles;
+mod history;
 mod input;
 pub use handles::{DetachHandle, InputWriter, ResizeHandle, ScreenReader, Surface};
+pub use history::Snapshot;
 pub mod jobs;
 #[cfg(feature = "network")]
 pub mod network;
 pub mod observe;
+pub mod recipes;
 mod routes;
 mod session;
 #[cfg(test)]
@@ -53,6 +56,7 @@ enum Update {
 #[derive(Default)]
 struct Mailbox {
     update: Option<Update>,
+    history: history::History,
     activity: Option<Activity>,
     revision: ActivityRevision,
     activity_changed: bool,
@@ -107,6 +111,9 @@ impl Latest {
         // A failed connection, close, or confirmed detach ends the lifetime
         // of every hint, even if the terminal stays hidden indefinitely.
         let cleared = matches!(update, Update::Notice(_)) && slot.set_activity(None);
+        if matches!(update, Update::Notice(_)) {
+            slot.history.clear();
+        }
         let previous = slot.update.replace(update);
         drop(slot);
         if previous.is_none() || cleared {
@@ -114,6 +121,7 @@ impl Latest {
         }
     }
 
+    #[cfg(test)]
     fn take(&self) -> Option<Update> {
         self.slot.lock().unwrap().update.take()
     }
@@ -126,6 +134,12 @@ impl Latest {
         let mut last = None;
         move |event| {
             match event {
+                Event::History(view) => {
+                    if self.slot.lock().unwrap().history.receive(view) {
+                        (self.wake)();
+                    }
+                    return Ok(());
+                }
                 Event::Activity(activity) => {
                     if self.slot.lock().unwrap().set_activity(Some(activity)) {
                         (self.wake)();
@@ -133,7 +147,12 @@ impl Latest {
                     return Ok(());
                 }
                 Event::Screen(text) => last = Some(Arc::new(text)),
-                Event::Resized(confirmed) => size = confirmed,
+                Event::Resized(confirmed) => {
+                    if size != confirmed {
+                        self.slot.lock().unwrap().history.retire_view();
+                        size = confirmed;
+                    }
+                }
                 Event::Closed => {
                     self.publish(Update::Notice("Shell closed.".into()));
                     return Ok(());
@@ -154,6 +173,7 @@ impl Latest {
 }
 
 struct Connection {
+    viewport: history::Viewport,
     tab_host: Option<String>,
     tab_destination: Option<String>,
     focus: handles::Focus,
@@ -270,13 +290,17 @@ impl Shellport {
     /// Re-arm notifications for an overview that displays this pane. Call
     /// this on wake for every hidden pane. Its screen remains queued.
     pub fn poll_activity(&mut self) -> bool {
-        std::mem::take(&mut self.latest.slot.lock().unwrap().activity_changed)
+        let mut slot = self.latest.slot.lock().unwrap();
+        if let Some(c) = &mut self.connection {
+            c.viewport.retire_stale(&slot.history);
+        }
+        std::mem::take(&mut slot.activity_changed)
     }
 
     pub fn frame(&self) -> &Frame {
         self.connection
             .as_ref()
-            .and_then(|c| c.prompt.as_ref())
+            .and_then(|c| c.prompt.as_ref().or(c.viewport.frame.as_ref()))
             .unwrap_or(&self.display.frame)
     }
 
@@ -289,6 +313,9 @@ impl Shellport {
         if self.paste_prompt_visible() {
             return "Shellport - Local paste prompt";
         }
+        if self.scrollback_target() > 0 {
+            return "Shellport - Scrollback";
+        }
         if self
             .connection
             .as_ref()
@@ -298,6 +325,9 @@ impl Shellport {
         }
         match self.page {
             Page::Live => "Shellport - Remote shell",
+            Page::Address { .. } if self.args.embedded_tailscale() => {
+                "Shellport - Embedded Tailscale"
+            }
             Page::Picker { .. } | Page::Address { .. } => "Shellport - Select a peer",
             Page::Notice(_) | Page::JobsOnly => "Shellport - Local notice",
             _ => "Shellport",
@@ -360,12 +390,21 @@ impl Shellport {
     }
 
     fn reset(&mut self) {
+        self.latest.slot.lock().unwrap().history.clear();
         self.connection = None;
         self.latest = Latest::new(self.latest.wake.clone());
     }
 
     fn discover(&mut self) {
         self.reset();
+        if self.args.embedded_tailscale() {
+            self.page = Page::Address {
+                value: String::new(),
+                peers: Vec::new(),
+            };
+            self.paint_page();
+            return;
+        }
         self.page = Page::Discovering;
         let path = self.args.tailscale.clone();
         let mailbox = self.latest.clone();
@@ -396,6 +435,7 @@ impl Shellport {
             _ => &[],
         };
         self.connection = Some(Connection {
+            viewport: history::Viewport::default(),
             tab_host: discovery::tab_host(&target, peers),
             tab_destination: target
                 .rsplit('@')
@@ -413,21 +453,23 @@ impl Shellport {
         self.paint_page();
         let size = self.size;
         let mailbox = self.latest.clone();
-        let mut options = self.args.options();
+        let options = self.args.options();
+        let controls = session::Controls {
+            input: rx,
+            lines: self.args.scrollback_lines(),
+            depth: mailbox.slot.lock().unwrap().history.depth.subscribe(),
+        };
         let port = self.args.port;
         thread::spawn(move || {
-            let result = args::resolve(&target, port, &mut options).and_then(|addr| {
-                let _route = pending.resolve(addr)?;
-                session::run(
-                    options,
-                    permit,
-                    addr,
-                    size,
-                    rx,
-                    cancelled.clone(),
-                    mailbox.session(size),
-                )
-            });
+            let result = session::run(
+                options,
+                permit,
+                (&target, port, pending),
+                size,
+                controls,
+                cancelled.clone(),
+                mailbox.session(size),
+            );
             if let Err(e) = result
                 && !cancelled.is_cancelled()
             {
@@ -440,8 +482,20 @@ impl Shellport {
     /// reads the network, resolves hostnames or spawns subprocesses here.
     pub fn poll(&mut self) -> bool {
         let activity_changed = self.poll_activity();
-        match self.latest.take() {
-            None => return activity_changed,
+        let (update, history_changed) = {
+            let mut slot = self.latest.slot.lock().unwrap();
+            (
+                slot.update.take(),
+                std::mem::take(&mut slot.history.changed),
+            )
+        };
+        match update {
+            None => {
+                if history_changed && self.is_live() {
+                    self.refresh_viewport();
+                }
+                return activity_changed || history_changed;
+            }
             Some(Update::Peers(peers)) => {
                 self.page = Page::Picker {
                     peers,
@@ -458,7 +512,12 @@ impl Shellport {
                     c.focus.update(self.focused);
                 }
                 let changed = self.display.update(size, text.as_bytes());
-                return activity_changed || (changed && !self.paste_prompt_visible());
+                if history_changed || self.scrollback_target() > 0 {
+                    self.refresh_viewport();
+                }
+                return history_changed
+                    || activity_changed
+                    || (changed && !self.paste_prompt_visible());
             }
             Some(Update::Notice(message)) => {
                 self.reset();
@@ -491,7 +550,7 @@ impl Shellport {
             return changed;
         }
         // Keep Ctrl-L (clear screen) available to the remote shell. On
-        // local pages it also offers a direct route without Tailscale.
+        // local pages it offers manual entry without changing transports.
         if matches!(
             self.page,
             Page::Discovering | Page::Picker { .. } | Page::Notice(_)
@@ -513,6 +572,20 @@ impl Shellport {
         }
         match &mut self.page {
             Page::Live => {
+                if shift && !ctrl && !alt {
+                    let page = self.display.frame.rows.len().saturating_sub(1).max(1) as u16;
+                    let depth = self.scrollback_target();
+                    match key {
+                        Key::PageUp => return self.scrollback_to(depth.saturating_add(page)),
+                        Key::PageDown => return self.scrollback_to(depth.saturating_sub(page)),
+                        Key::Home => return self.scrollback_to(u16::MAX),
+                        Key::End => return self.scrollback_to(0),
+                        _ => (),
+                    }
+                }
+                if key == Key::Escape && self.scrollback_target() > 0 {
+                    return self.scrollback_to(0);
+                }
                 if ctrl && matches!(&key, Key::Text(t) if t == "]" || t == "\x1d") {
                     return self.detach_handle().is_some_and(DetachHandle::detach);
                 }
@@ -626,7 +699,16 @@ impl Shellport {
                 let suffix = &line[line.len().saturating_sub(width)..];
                 cursor = Some((suffix.len() as u16, 2));
                 lines.push(suffix.to_owned());
-                lines.push("[user@]host[:port]    Enter connects    Esc returns to peers".into());
+                if self.args.embedded_tailscale() {
+                    lines.push("Embedded Tailscale    [user@]host[:port]    Esc clears".into());
+                    lines.push(
+                        "Enter connects with a new ephemeral node. No direct fallback.".into(),
+                    );
+                } else {
+                    lines.push(
+                        "[user@]host[:port]    Enter connects    Esc returns to peers".into(),
+                    );
+                }
             }
             Page::Picker {
                 peers,
@@ -661,9 +743,18 @@ impl Shellport {
             Page::Notice(message) => {
                 lines.push(message.clone());
                 lines.push(String::new());
-                lines.push("Enter opens the Tailscale picker.    Ctrl-L enters an address.".into());
+                lines.push(if self.args.embedded_tailscale() {
+                    "Enter returns to Embedded Tailscale.".into()
+                } else {
+                    "Enter opens the Tailscale picker.    Ctrl-L enters an address.".into()
+                });
             }
-            Page::Connecting(host) => lines.push(format!("Connecting to {host}    Esc cancels")),
+            Page::Connecting(host) => {
+                lines.push(format!("Connecting to {host}    Esc cancels"));
+                if self.args.embedded_tailscale() {
+                    lines.push("Embedded Tailscale".into());
+                }
+            }
             Page::Detaching => lines.push("Waiting for detach confirmation...".into()),
             Page::Live => return false,
         }

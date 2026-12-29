@@ -8,7 +8,7 @@
 
 use crate::{
     Wake,
-    args::{self, Launch},
+    args::Launch,
     authority::{Answer, Permit},
     routes::Routes,
     session::{self, Options},
@@ -366,13 +366,12 @@ impl Target {
         offsets: [Option<u64>; 2],
         log: &mut Log,
     ) -> Result<State> {
-        let mut options = self
+        let options = self
             .options
             .clone()
             .context("Missing observer credential")?;
-        let addr = args::resolve(&self.host, self.port, &mut options)?;
-        let _route = self.routes.jobs(addr, &mail.stop).await?;
-        let (link, signer) = session::connect(options, addr, &mail.stop).await?;
+        let (_route, link, signer) =
+            session::open_jobs(options, &self.host, self.port, &self.routes, &mail.stop).await?;
         let admission = link
             .observe(
                 self.job,

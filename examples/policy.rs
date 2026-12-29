@@ -122,6 +122,7 @@ fn check_report(report: &Value) -> Result<()> {
     expected.insert("observe::gap_is_monotone".to_owned(), 3);
     expected.insert("authority::review_lifetime".to_owned(), 4);
     expected.insert("authority::service_lifetime".to_owned(), 4);
+    expected.insert("authority::command::command_limits".to_owned(), 6);
     let total = expected.len();
     let covers = expected.values().sum::<u64>();
     let summary = &report["verification_results"]["summary"];

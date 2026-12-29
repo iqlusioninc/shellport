@@ -1,0 +1,242 @@
+//! One silent notice per absence. Only a fresh incident bit crosses from
+//! the inbox. No host, command, output, or click handler reaches the OS.
+
+use rune::Waker;
+use rune_notify::{Identity, Notification, Permission};
+use shellport::recipes::Store;
+use std::sync::mpsc::{self, Receiver};
+
+const ID: &str = "shellport-activity";
+
+#[derive(Default)]
+pub(crate) struct Alerts {
+    wake: Option<Waker>,
+    store: Option<Store>,
+    pending: Option<Receiver<Permission>>,
+    opted_in: bool,
+    allowed: bool,
+    error: Option<&'static str>,
+    foreground_seen: bool,
+    incident: bool,
+    posted: bool,
+}
+
+impl Alerts {
+    /// Only the ordinary interactive application calls setup. A saved
+    /// choice still requires a non-prompting OS check on each launch.
+    pub(crate) fn setup(&mut self, wake: Waker) {
+        if rune_notify::is_headless() {
+            return;
+        }
+        self.wake = Some(wake);
+        self.store = Store::local().ok();
+        match self.store.as_ref().and_then(|s| s.notifications().ok()) {
+            Some(true) => {
+                self.opted_in = true;
+                self.check(false);
+            }
+            Some(false) => (),
+            None => self.error = Some("Cannot read alert settings"),
+        }
+    }
+
+    /// Never call post with undetermined permission. On macOS, even
+    /// posting a silent notification could otherwise open a prompt.
+    fn check(&mut self, ask: bool) {
+        let Some(wake) = self.wake.clone() else {
+            return;
+        };
+        let identity = Identity::new("io.iqlusion.Shellport", "Shellport");
+        if rune_notify::register(&identity).is_err() {
+            self.error = Some("Alerts unavailable");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let done = move |permission| {
+            if tx.send(permission).is_ok() {
+                wake();
+            }
+        };
+        if ask {
+            rune_notify::request_permission(done);
+        } else {
+            rune_notify::permission(done);
+        }
+    }
+
+    pub(crate) fn control(&self) -> Option<(&'static str, Option<&'static str>)> {
+        self.wake.as_ref()?;
+        let title = if self.pending.is_some() {
+            "Cancel alerts"
+        } else if self.opted_in {
+            "Turn off alerts"
+        } else {
+            "Enable desktop alerts"
+        };
+        Some((title, self.error))
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        self.error = None;
+        if self.pending.take().is_some() || self.opted_in {
+            // Invalidate the old receiver before changing the preference.
+            // A delayed answer cannot enable a cancelled request.
+            self.allowed = false;
+            if self.opted_in {
+                self.save(false);
+            }
+        } else {
+            self.check(true);
+        }
+    }
+
+    fn save(&mut self, value: bool) {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.set_notifications(value).is_ok())
+        {
+            self.opted_in = value;
+        } else {
+            self.error = Some("Alert setting not saved");
+        }
+    }
+
+    pub(crate) fn focus(&mut self, active: bool) {
+        self.incident = false;
+        if active {
+            self.foreground_seen = true;
+            if std::mem::take(&mut self.posted) {
+                rune_notify::remove(&[ID]);
+            }
+        }
+    }
+
+    pub(crate) fn incident(&mut self, active: bool) {
+        self.incident |= !active && self.foreground_seen && self.opted_in && self.allowed;
+    }
+
+    fn take_notice(&mut self, active: bool, submitted: bool) -> bool {
+        if submitted {
+            self.incident(active);
+        }
+        std::mem::take(&mut self.incident) && !active && self.allowed && !self.posted
+    }
+
+    /// Driven by worker and permission callbacks, with no timer or replay
+    /// of incidents that happened before permission was granted.
+    pub(crate) fn poll(&mut self, active: bool, submitted: bool) -> bool {
+        if self.take_notice(active, submitted) {
+            let notice = Notification::new(ID, "Shellport").body("New activity to review.");
+            self.posted = rune_notify::post(&notice);
+            if !self.posted {
+                self.allowed = false;
+                self.error = Some("Alerts unavailable");
+                return true;
+            }
+        }
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        let permission = match rx.try_recv() {
+            Ok(p) => p,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Permission::Unavailable,
+        };
+        self.pending = None;
+        if permission == Permission::Allowed {
+            if !self.opted_in {
+                self.save(true);
+            }
+            self.allowed = self.opted_in;
+        } else {
+            self.allowed = false;
+            self.error = Some(match permission {
+                Permission::Denied => "Blocked in system settings",
+                Permission::NotDetermined | Permission::Provisional => "Permission required",
+                _ => "Alerts unavailable",
+            });
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_incident_replay_across_focus_or_consent() {
+        let mut a = Alerts::default();
+        assert!(a.control().is_none());
+        assert!(!a.take_notice(false, true));
+        a.opted_in = true;
+        a.allowed = true;
+        assert!(!a.take_notice(false, true)); // launching
+        a.focus(true);
+        a.incident(true);
+        a.focus(false);
+        assert!(!a.take_notice(false, false));
+        a.incident(false);
+        a.incident(false);
+        assert!(a.take_notice(false, false));
+        a.posted = true;
+        assert!(!a.take_notice(false, true));
+        a.posted = false; // avoid calling the OS in a unit test
+        a.focus(true);
+        a.focus(false);
+        assert!(a.take_notice(false, true));
+        a.incident(false);
+        a.focus(true);
+        assert!(!a.take_notice(false, false));
+        a.allowed = false;
+        a.incident(false);
+        a.allowed = true;
+        assert!(!a.take_notice(false, false));
+    }
+
+    #[test]
+    fn late_or_denied_permission_never_enables_posting() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = Alerts {
+            pending: Some(rx),
+            ..Alerts::default()
+        };
+        tx.send(Permission::Allowed).unwrap();
+        a.toggle();
+        assert!(!a.poll(false, false));
+        assert!(!a.allowed);
+        let (tx, rx) = mpsc::channel();
+        a.pending = Some(rx);
+        tx.send(Permission::Denied).unwrap();
+        assert!(a.poll(false, false));
+        assert!(!a.allowed);
+        assert!(!a.opted_in);
+        assert!(a.error.is_some());
+    }
+
+    #[test]
+    fn successful_opt_in_is_persisted_and_explicitly_revocable() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::at(dir.path().canonicalize()?.join("local"));
+        let (tx, rx) = mpsc::channel();
+        let mut a = Alerts {
+            store: Some(store.clone()),
+            pending: Some(rx),
+            ..Alerts::default()
+        };
+        a.focus(true);
+        a.focus(false);
+        assert!(!store.notifications()?);
+        tx.send(Permission::Allowed)?;
+        assert!(a.poll(false, true));
+        assert!(store.notifications()?);
+        assert!(!a.take_notice(false, false));
+        assert!(a.take_notice(false, true));
+        a.toggle();
+        assert!(!a.take_notice(false, true));
+        assert!(!store.notifications()?);
+        Ok(())
+    }
+}

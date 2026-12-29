@@ -18,6 +18,7 @@ struct Demo {
     process: Child,
     operation: String,
     reader_args: String,
+    jobs_endpoint: String,
 }
 
 impl Drop for Demo {
@@ -56,6 +57,7 @@ impl Demo {
             process: cmd.spawn()?,
             operation: String::new(),
             reader_args: String::new(),
+            jobs_endpoint: String::new(),
         };
         let mut args = None;
         let reader = BufReader::new(demo.process.stdout.take().unwrap());
@@ -66,6 +68,9 @@ impl Demo {
             }
             if let Some(reader) = line.strip_prefix("Reader: ") {
                 demo.reader_args = reader.to_owned();
+            }
+            if let Some(endpoint) = line.strip_prefix("Jobs endpoint: ") {
+                demo.jobs_endpoint = endpoint.to_owned();
             }
             if let Some(target) = line.strip_prefix(if hybrid {
                 "cargo run --locked --features ml-kem -- "
@@ -110,7 +115,7 @@ impl Client {
 
     // Wait for real notifications. Intermediate repaints can be coalesced,
     // so require progress rather than a particular PTY line or frame count.
-    fn wait(&mut self, goal: &str, ready: impl Fn(&Shellport) -> bool) -> Result<()> {
+    fn wait(&mut self, goal: &str, mut ready: impl FnMut(&Shellport) -> bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             self.wake
@@ -278,6 +283,48 @@ fn scrolling_resize_detach_and_resume() -> Result<()> {
                 .iter()
                 .any(|row| row.text.starts_with("Shell closed."))
     })
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd (SHELLPORT_SGD overrides the local build)"]
+fn scrollback_survives_reattachment_with_a_different_viewer_limit() -> Result<()> {
+    // One burst followed by 64 seconds of silence. The 36-row grid has
+    // lines 30..=64 plus one blank row. A history request must wake the
+    // driver without another repaint or a keystroke.
+    let (_demo, target) = Demo::start(
+        false,
+        &["--scrollback-lines", "24", "--rate", "1", "--burst", "64"],
+    )?;
+    for (resume, depth) in [(false, 12), (true, 24)] {
+        // A narrow first viewer must leave all 24 retained rows available
+        // to a later attachment. Both viewers start at the same live grid.
+        let limit = if resume { 48 } else { 12 };
+        let mut client = Client::connect(&format!("--scrollback-lines {limit} {target}"), resume)?;
+        client.wait("live grid and history bounds", |app| {
+            counter(app) == 64 && app.scrollback_available() == depth
+        })?;
+        assert_eq!(client.app.scrollback_offset(), 0);
+        let live = client.app.frame().clone();
+        assert!(live.rows[0].text.starts_with("0000000030 Lorem ipsum"));
+
+        client.app.scrollback_to(depth);
+        client.wait("history page", |app| app.scrollback_offset() == depth)?;
+        let view = client.app.frame();
+        assert_eq!(view.cursor, None);
+        for (index, row) in view.rows.iter().enumerate() {
+            let line = 30 - usize::from(depth) + index;
+            assert!(row.text.starts_with(&format!("{line:010} Lorem ipsum")));
+        }
+
+        // Returning to live must neither mutate the grid nor echo input.
+        client.app.scrollback_to(0);
+        assert_eq!(client.app.frame().rows, live.rows);
+        assert_eq!(client.app.frame().cursor, live.cursor);
+        client.detach()?;
+        assert_eq!(client.app.scrollback_available(), 0);
+        assert_eq!(client.app.scrollback_offset(), 0);
+    }
+    Ok(())
 }
 
 #[test]
@@ -675,4 +722,155 @@ fn observer_reads_both_streams_without_consuming_owner_output() -> Result<()> {
     assert!(reader.poll().is_none());
     terminal.wait("continued terminal output", |p| counter(p) > first)?;
     terminal.detach()
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd"]
+fn find_fetches_multiple_pages_without_moving_the_live_grid() -> Result<()> {
+    let (_demo, target) = Demo::start(
+        false,
+        &["--scrollback-lines", "128", "--rate", "1", "--burst", "160"],
+    )?;
+    let mut client = Client::connect(&target, false)?;
+    client.wait("all rows", |app| {
+        counter(app) == 160 && app.scrollback_available() == 125
+    })?;
+    let mut search = client.app.snapshot(true);
+    client.wait("complete search window", |_| search.refresh())?;
+    assert!(search.current());
+    assert!(!search.loading());
+    let doc = search.frame();
+    assert_eq!(doc.find("Lorem ipsum").len(), 160);
+    let first = doc.find("0000000001 Lorem")[0];
+    assert_eq!(doc.selected_text(first), "0000000001 Lorem");
+    assert_eq!(client.app.scrollback_offset(), 0);
+    assert_eq!(counter(&client.app), 160);
+    client.detach()?;
+    assert!(!search.current());
+    Ok(())
+}
+
+#[cfg(feature = "tailscale")]
+#[test]
+fn embedded_picker_never_starts_cli_discovery() -> Result<()> {
+    let args = Args::try_parse_from(["shellport", "--embedded-tailscale"])?;
+    let first = Shellport::new(args, Arc::new(|| {}));
+    for mut pane in [first.new_tab(), first] {
+        assert_eq!(pane.window_title(), "Shellport - Embedded Tailscale");
+        assert!(pane.ready_to_capture());
+        assert!(pane.can_close() && pane.selected_peer().is_none());
+        assert!(!pane.key(Key::Enter, false, false, false));
+        assert!(pane.key(Key::Text("demo@peer.invalid".into()), false, false, false));
+        assert!(pane.key(Key::Escape, false, false, false));
+        assert!(!pane.key(Key::Enter, false, false, false));
+        assert!(pane.key(Key::Function(5), false, false, false));
+        assert_eq!(pane.window_title(), "Shellport - Embedded Tailscale");
+        assert!(pane.can_close() && pane.activity().is_none());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "tailscale")]
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd"]
+fn missing_embedded_key_stays_on_the_selected_transport() -> Result<()> {
+    // The fixture has a real ShellGuard pairing and no Tailscale credentials.
+    // This exercises SDK startup without contacting the control plane.
+    let (_demo, target) = Demo::start(false, &[])?;
+    let (pairing, _) = target.rsplit_once(' ').context("missing demo listener")?;
+    let mut client = Client::connect(
+        &format!("--embedded-tailscale {pairing} demo@peer.invalid"),
+        false,
+    )?;
+    let error = client
+        .wait("enrollment refusal", Shellport::is_live)
+        .err()
+        .context("unexpected shell attachment")?;
+    ensure!(
+        error.to_string().contains("open tailscale.authkey"),
+        "{error}"
+    );
+    assert!(client.app.can_close());
+    assert!(client.app.key(Key::Enter, false, false, false));
+    assert_eq!(client.app.window_title(), "Shellport - Embedded Tailscale");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires non-root, ssh-keygen, and sgd"]
+fn review_submit_and_lookup_one_command() -> Result<()> {
+    use std::{fs, path::Path};
+    let (demo, target) = Demo::start(false, &["--empty-jobs"])?;
+    let args =
+        Args::try_parse_from(std::iter::once("shellport").chain(target.split_ascii_whitespace()))?;
+    let endpoint = || args.jobs_at(None, demo.jobs_endpoint.clone());
+    let review = || {
+        endpoint()?.command(
+            "literal",
+            &["/bin/echo".into(), "two words".into(), "".into()],
+            30,
+        )
+    };
+    let wake = || {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (
+            Arc::new(move || {
+                let _ = tx.try_send(());
+            }),
+            rx,
+        )
+    };
+    let timeout = Duration::from_secs(25);
+
+    // Replacing the peer file after review must fail locally, even with
+    // the original owner certificate and a syntactically valid public key.
+    let choice = review()?;
+    let dir = Path::new(choice.config_dir());
+    let pin = dir.join("peer.pub");
+    let original = fs::read(&pin)?;
+    fs::write(&pin, fs::read(dir.join("public.key"))?)?;
+    let (notify, rx) = wake();
+    let mut changed = choice.submit(notify, |_| bail!("unexpected window"))?;
+    rx.recv_timeout(timeout)?;
+    fs::write(&pin, original)?;
+    let error = changed.poll().context("missing result")?.unwrap_err();
+    ensure!(
+        error
+            .to_string()
+            .contains("Pairing or command credentials changed")
+    );
+    ensure!(changed.operation().is_none() && changed.poll().is_none());
+
+    // The listener permits only one operation. Failing to save the ID
+    // must leave that slot free for the independently approved request.
+    let (notify, rx) = wake();
+    let mut failed = review()?.submit(notify, |_| bail!("journal unavailable"))?;
+    rx.recv_timeout(timeout)?;
+    let error = failed.poll().context("missing record error")?.unwrap_err();
+    ensure!(error.to_string().contains("No reservation sent"));
+    ensure!(failed.operation().is_some() && failed.poll().is_none());
+
+    let choice = review()?;
+    assert_eq!(choice.argv(), ["/bin/echo", "two words", ""]);
+    assert_eq!(choice.host(), demo.jobs_endpoint);
+    let (journal, recorded) = mpsc::sync_channel(1);
+    let (notify, rx) = wake();
+    let mut pending = choice.submit(notify, move |op| {
+        journal.send(op)?;
+        Ok(())
+    })?;
+    rx.recv_timeout(timeout)?;
+    let job = pending.poll().context("missing dispatch receipt")??;
+    let operation = recorded.try_recv()?;
+    assert_eq!(pending.operation(), Some(operation));
+    ensure!(pending.poll().is_none());
+
+    let (notify, rx) = wake();
+    let inspection = endpoint()?.lookup(operation)?.refresh(notify)?;
+    rx.recv_timeout(timeout)?;
+    let result = inspection.poll().context("missing lookup receipt")??;
+    assert_eq!(result.job, job);
+    // Start can be acknowledged before the first worker report.
+    ensure!(result.streams.is_some() || result.state == "Dispatch possible");
+    Ok(())
 }

@@ -1,7 +1,7 @@
 # A new login path must account for the local permit, even if the
 # certificate would let the server accept a stronger request.
 disallowed-methods = [
-    { path = "shellguard_protocol::auth::Identity::load", reason = "use authority::Signer::load" },
+    { path = "shellguard_protocol::auth::Identity::load", reason = "use authority::Signer::prepare" },
     { path = "shellguard_protocol::auth::Identity::sign", reason = "use authority::Signer::sign with an exact permit" },
     { path = "shellguard_client::login::Login::new", reason = "use the ShellGuard Tokio drivers with an exact permit" },
 ]

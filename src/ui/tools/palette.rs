@@ -102,7 +102,7 @@ impl Palette {
         }
         if terminal {
             add(
-                "Find on visible screen".into(),
+                "Find in terminal and scrollback".into(),
                 Action::Find,
                 format!("{shortcut} F"),
             );

@@ -8,10 +8,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::authority::{Binding, Permit, Signer};
+use crate::{
+    args,
+    authority::{Binding, Permit, Signer},
+    routes::{Lookup, Reservation, Routes},
+};
 use anyhow::{Context, Result, bail, ensure};
 use shellguard::tokio::{Cancellation, Decision, Link, terminal};
-use shellguard_client::{activity::Activity, terminal::Record};
+use shellguard_client::{
+    activity::Activity,
+    terminal::{Record, Scrollback},
+};
 use shellguard_protocol::{
     HandshakeProtocol, LoginReply, MAX_INPUT, SessionRequest, account, config_dir, keys,
 };
@@ -29,10 +36,15 @@ pub struct Options {
     pub certificate: Option<PathBuf>,
     pub user: Option<String>,
     pub ml_kem: bool,
+    pub(crate) embedded_tailscale: bool,
     pub(crate) binding: Binding,
 }
 
 impl Options {
+    pub(crate) fn embedded_tailscale(&self) -> bool {
+        self.embedded_tailscale
+    }
+
     pub(crate) fn directory(&self) -> Result<PathBuf> {
         config_dir(
             self.config_dir
@@ -76,8 +88,9 @@ pub enum Input {
 
 /// The driver has already validated the entire repaint. Move the resulting
 /// text directly into the latest-image slot without reparsing the grammar.
-pub enum Event {
+pub enum Event<'a> {
     Screen(String),
+    History(&'a Scrollback),
     /// A display hint without PTY text, profile IDs, or input authority.
     Activity(Activity),
     /// The PTY accepted a resize. Reflow even if subsequent pulls return
@@ -98,14 +111,77 @@ pub(crate) fn drive<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
         .block_on(future)
 }
 
-/// The address selects a route. Only the configured peer key authenticates
-/// the device at the far end.
-pub(crate) async fn connect(
+enum Claim {
+    Terminal(Lookup),
+    Jobs(Routes),
+}
+
+impl Claim {
+    async fn reserve(
+        self,
+        addr: SocketAddr,
+        stop: &Cancellation,
+        embedded: bool,
+    ) -> Result<Reservation> {
+        ensure!(!stop.is_cancelled(), "Cancelled");
+        match self {
+            Self::Terminal(pending) => pending.resolve(addr),
+            // A paired terminal may still be enrolling. Allow the SDK's
+            // 30-second startup budget plus the usual scheduling margin.
+            Self::Jobs(routes) if embedded => {
+                routes
+                    .jobs_within(addr, stop, std::time::Duration::from_secs(40))
+                    .await
+            }
+            Self::Jobs(routes) => routes.jobs(addr, stop).await,
+        }
+    }
+}
+
+enum Route {
+    Native(SocketAddr, Reservation),
+    #[cfg(feature = "tailscale")]
+    Tailnet(shellguard::tokio::tailscale::Target, u16, Claim),
+}
+
+/// Bind the reservation first so the worker drops the link before
+/// releasing the listener. Keep both through the last datagram.
+pub(crate) async fn open_jobs(
     options: Options,
-    addr: SocketAddr,
+    host: &str,
+    port: u16,
+    routes: &Routes,
     stop: &Cancellation,
-) -> Result<(Link, Signer)> {
+) -> Result<(Reservation, Link, Signer)> {
+    open(options, host, port, Claim::Jobs(routes.clone()), stop).await
+}
+
+/// The address selects a route. Only the configured peer key authenticates
+/// the device at the far end. Finish local credential checks before creating
+/// an ephemeral node, and reserve the resolved listener before handshaking.
+async fn open(
+    mut options: Options,
+    host: &str,
+    port: u16,
+    claim: Claim,
+    stop: &Cancellation,
+) -> Result<(Reservation, Link, Signer)> {
     ensure!(!stop.is_cancelled(), "Cancelled");
+    let route = if options.embedded_tailscale() {
+        #[cfg(not(feature = "tailscale"))]
+        bail!("rebuild Shellport with --features tailscale");
+        #[cfg(feature = "tailscale")]
+        {
+            let host = args::split_user(host, &mut options)?;
+            let (target, port) = args::tailnet(host, port)?;
+            Route::Tailnet(target, port, claim)
+        }
+    } else {
+        let addr = args::resolve(host, port, &mut options)?;
+        // Release the pending lookup before touching key files. Jobs on
+        // other listeners can proceed while the terminal loads its identity.
+        Route::Native(addr, claim.reserve(addr, stop, false).await?)
+    };
     let protocol = options.protocol()?;
     let dir = options.directory()?;
     let (private, certificate) = options.paths(&dir);
@@ -115,19 +191,46 @@ pub(crate) async fn connect(
     };
     ensure!(!user.is_empty(), "missing login name");
     let peer = keys::peer(&dir)?;
-    let signer = Signer::load(&private, &certificate, user, &options.binding, addr, peer)?;
-
-    let socket = UdpSocket::bind(if addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
-    .await?;
-    let mut link = Link::initiator(socket, addr, keys::secret(&dir)?, peer, protocol).await?;
-    // Key loading can block. Check again before the first datagram.
+    let bind = Signer::prepare(&private, &certificate, user, &options.binding, peer)?;
+    let secret = keys::secret(&dir)?;
+    // Key loading can block. Check again before enrollment or a handshake.
+    ensure!(!stop.is_cancelled(), "Cancelled");
+    let (reservation, addr, mut link) = match route {
+        Route::Native(addr, reserved) => {
+            let socket = UdpSocket::bind(if addr.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            })
+            .await?;
+            let link = Link::initiator(socket, addr, secret, peer, protocol).await?;
+            (reserved, addr, link)
+        }
+        #[cfg(feature = "tailscale")]
+        Route::Tailnet(target, port, claim) => {
+            let (lease, network) = crate::routes::Lease::service(port)?;
+            let (socket, addr) = tokio::select! {
+                biased;
+                () = stop.cancelled() => bail!("Cancelled"),
+                result = target.connect_on(network, &dir) => result?,
+            };
+            let reserved = claim.reserve(addr, stop, true).await?.with_lease(lease);
+            let link = Link::initiator_with_datagrams(socket, addr, secret, peer, protocol)?;
+            (reserved, addr, link)
+        }
+    };
+    let signer = bind(addr)?;
     ensure!(!stop.is_cancelled(), "Cancelled");
     link.connect()?;
-    Ok((link, signer))
+    Ok((reservation, link, signer))
+}
+
+/// Coalesce changes to the viewport independently of the ordered PTY
+/// queue. A trackpad gesture can never fill that queue or split a paste.
+pub(crate) struct Controls {
+    pub input: Receiver<Input>,
+    pub lines: u16,
+    pub depth: tokio::sync::watch::Receiver<u16>,
 }
 
 /// Run one approved shell. Only a matching receipt confirms detach.
@@ -135,9 +238,9 @@ pub(crate) async fn connect(
 pub fn run(
     options: Options,
     permit: Permit,
-    addr: SocketAddr,
+    destination: (&str, u16, Lookup),
     size: (u16, u16),
-    input: Receiver<Input>,
+    controls: Controls,
     stop: Cancellation,
     mut emit: impl FnMut(Event) -> Result<()> + Send,
 ) -> Result<()> {
@@ -149,7 +252,9 @@ pub fn run(
         "expected an interactive shell permit"
     );
     drive(async {
-        let (link, signer) = connect(options, addr, &stop).await?;
+        let (host, port, pending) = destination;
+        let (_route, link, signer) =
+            open(options, host, port, Claim::Terminal(pending), &stop).await?;
         let admission = link
             .terminal(
                 permit.request(),
@@ -178,7 +283,7 @@ pub fn run(
 
         let number = shell.number();
         let mut pane = Pane {
-            rx: input,
+            controls,
             inbox: Inbox::default(),
             live: false,
             emit: &mut emit,
@@ -192,13 +297,25 @@ pub fn run(
 }
 
 struct Pane<F> {
-    rx: Receiver<Input>,
+    controls: Controls,
     inbox: Inbox,
     live: bool,
     emit: F,
 }
 
 impl<F: FnMut(Event) -> Result<()> + Send> terminal::Host for Pane<F> {
+    fn scrollback_lines(&self) -> u16 {
+        self.controls.lines
+    }
+
+    fn scrollback_depth(&self) -> u16 {
+        *self.controls.depth.borrow()
+    }
+
+    fn scrollback(&mut self, view: &Scrollback) -> Result<()> {
+        (self.emit)(Event::History(view))
+    }
+
     fn event(&mut self, event: terminal::Event) -> Result<()> {
         match event {
             terminal::Event::Screen(image) => {
@@ -215,11 +332,14 @@ impl<F: FnMut(Event) -> Result<()> + Send> terminal::Host for Pane<F> {
         if !self.live {
             return Ok(None);
         }
-        Ok(self.inbox.next(&mut self.rx)?.map(|input| match input {
-            Input::Keys(keys) => terminal::Input::Record(Record::Keys(keys)),
-            Input::Resize(cols, rows) => terminal::Input::Record(Record::Resize(cols, rows)),
-            Input::Detach => terminal::Input::Detach,
-        }))
+        Ok(self
+            .inbox
+            .next(&mut self.controls.input)?
+            .map(|input| match input {
+                Input::Keys(keys) => terminal::Input::Record(Record::Keys(keys)),
+                Input::Resize(cols, rows) => terminal::Input::Record(Record::Resize(cols, rows)),
+                Input::Detach => terminal::Input::Detach,
+            }))
     }
 
     async fn ready(&mut self) -> Result<()> {
@@ -230,7 +350,12 @@ impl<F: FnMut(Event) -> Result<()> + Send> terminal::Host for Pane<F> {
         // A cancelled recv consumes nothing. If it wins the race, save the
         // event until the driver checks the binding again and calls input.
         if self.inbox.buffered.is_none() {
-            self.inbox.buffered = Some(self.rx.recv().await.context("input channel closed")?);
+            tokio::select! {
+                input = self.controls.input.recv() => {
+                    self.inbox.buffered = Some(input.context("input channel closed")?);
+                }
+                changed = self.controls.depth.changed() => changed.context("viewport closed")?,
+            }
         }
         Ok(())
     }
@@ -305,14 +430,39 @@ mod tests {
     use terminal::Host;
     use tokio::sync::mpsc::channel;
 
+    #[cfg(feature = "tailscale")]
+    #[tokio::test]
+    async fn check_pairing_before_resolving_a_tailnet_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = Options {
+            config_dir: Some(dir.path().to_owned()),
+            embedded_tailscale: true,
+            ..Options::default()
+        };
+        let stop = Cancellation::default();
+        let routes = Routes::default();
+        let result = open_jobs(options.clone(), "tony@peer.invalid", 51821, &routes, &stop).await;
+        assert_eq!(result.err().unwrap().to_string(), "open peer.pub");
+
+        stop.cancel();
+        let result = open_jobs(options, "tony@peer.invalid", 51821, &routes, &stop).await;
+        assert_eq!(result.err().unwrap().to_string(), "Cancelled");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn readiness_preserves_input_until_the_driver_accepts_it() -> Result<()> {
         let (tx, rx) = channel(2);
+        let (depth, demand) = tokio::sync::watch::channel(0);
         let mut pane = Pane {
-            rx,
+            controls: Controls {
+                input: rx,
+                lines: 30,
+                depth: demand,
+            },
             inbox: Inbox::default(),
             live: false,
-            emit: |_| Ok(()),
+            emit: |_: Event| Ok(()),
         };
         tx.try_send(Input::Resize(90, 30)).unwrap();
         pane.event(terminal::Event::Activity(Activity::interactive()))?;
@@ -323,12 +473,19 @@ mod tests {
             () = std::future::ready(()) => {}
         }
         pane.event(terminal::Event::Screen(String::new()))?;
+        assert_eq!(pane.scrollback_lines(), 30);
+        assert_eq!(pane.scrollback_depth(), 0);
         pane.ready().await?;
         pane.ready().await?;
         assert!(matches!(
             pane.input()?,
             Some(terminal::Input::Record(Record::Resize(90, 30)))
         ));
+        depth.send(3)?;
+        depth.send(8)?;
+        pane.ready().await?;
+        assert_eq!(pane.scrollback_depth(), 8);
+        assert!(pane.input()?.is_none());
         tokio::select! {
             biased;
             _ = pane.ready() => panic!("empty queue was ready"),

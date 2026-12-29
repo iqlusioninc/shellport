@@ -11,8 +11,9 @@ The [delegation rule](../AGENTS.md#delegation) applies at each boundary.
 The worker passes the selected request to the ShellGuard Tokio driver
 and checks the driver's candidate against its permit on every signature.
 The terminal and output drivers consume the link. The inspection driver
-may retain the link for a separately authorized lookup follow-up. The
-window receives events and scoped handles. It never gets a live link.
+may retain the link for a separately authorized lookup follow-up. A
+command worker keeps its link through one submission. The window receives
+events and scoped handles. It never gets a live link.
 
 ## One input event
 
@@ -71,6 +72,42 @@ exercise readers derived from an owner. Compile-fail examples check the
 public interfaces and borrow lifetimes. The clipboard proof varies focus
 independently of queue identity. See [the policy checks](../policy/README.md) for the
 assumptions about event delivery, identity, and the transport.
+
+## One command
+
+An owner can ask the trusted picker to prepare a `CommandReview`. Loading
+a saved workflow supplies only a job name, a literal argument vector, and
+a time limit. The user chooses the destination for each run. Review binds
+the selection, account, transport, handshake, pairing directory, peer key,
+credential paths, and full public certificate to the encoded command.
+Arguments stay separate, including empty strings. Shellport never expands
+them as shell text. A user can still explicitly choose a shell as the
+executable. Saved workflows contain plaintext arguments. Keep secrets out.
+
+The chooser invalidates a pending approval on edit, blur, or navigation.
+**Run once** consumes the reviewed command. The worker rechecks the peer
+pin, account, and certificate before making a connection. The signing
+gate checks the proof's certificate before release. The address comes
+from the selected route at connection time. Authentication still depends
+on the paired public key. ShellGuard decides whether this identity may
+submit a command to this listener.
+
+1. Sign a window request and add a fresh client nonce. Write the resulting
+   operation ID to the local journal before sending Reserve. Failure here
+   leaves the listener's job slot untouched.
+2. Reserve the reviewed name, argument length, digest, and time limit.
+   Inspect the returned job and sign Stage for its current generation.
+   Upload the same encoded bytes on the admitted binding. Time spent
+   uploading counts against the reservation.
+3. Inspect that job again. Only a live Ready response for the same job
+   supplies the token for a separate signed Start. A matching acknowledgment
+   confirms the decision. Execution and exit can still be unknown.
+
+The window gets a `Submission` handle with the operation ID and a single
+result. It never receives the upload ID or ready token. Dropping the handle
+cancels pending work locally. It cannot recall a sent request. An ambiguous
+receipt leaves the journal entry unresolved. Open it for an explicit lookup
+with fresh authentication. Shellport never automatically dispatches again.
 
 ## Local objects and pending work
 

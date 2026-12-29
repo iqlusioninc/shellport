@@ -22,12 +22,20 @@ a separate observer identity. Only the independent terminal
 retains its own login authority. The server still decides whether to
 admit the observer, what history it can receive, and when to revoke it.
 
-[The authority module](../src/authority.rs) issues a private `Permit` before
-a worker starts. A permit holds the exact typed request. A retry borrows
-the same permit. The signer checks the candidate against it and signs the
-frozen request. A Jobs reply consumes the permit. Only a successful operation
-lookup can produce a follow-up permit, for a separately signed inspection
-of the returned job on the same link. A job reference alone grants nothing.
+[The authority module](../src/authority.rs) issues a private `Permit` for
+each signed request. A retry borrows the same permit. The signer checks
+the candidate against it and signs the frozen request. An inspection
+reply consumes its permit. Only a successful operation lookup can produce
+a follow-up for the inspector, a separately signed inspection of the
+returned job on the same link. A job reference alone grants nothing.
+
+The trusted picker can also offer one [command](../src/authority/command.rs)
+for approval. This requires both the interactive and owner decisions from
+the request policy. The ordinary permit factories still reject Window,
+Reserve, Stage, and Start. Only a consumed command review gives a worker
+the exact plan and the private sequence of permits for submission. Rust
+checks each typed receipt before proceeding. See [the command
+boundary](../docs/authority.md#one-command) for the limits on this grant.
 
 | Policy | Decision in the application |
 | --- | --- |
@@ -42,7 +50,7 @@ of the returned job on the same link. A job reference alone grants nothing.
 | [destination.shk](destination.shk) | Keep a handle bound to its address, paired key, account and subject. Require separate subjects for paired roles. |
 | [resolution.shk](resolution.shk) | Require an unchanged operation window, nonce and resolved job before authorizing another inspection. |
 | [lease.shk](lease.shk) | Admit a service start only within the original budget on both clocks. |
-| [reserve.shk](reserve.shk) | Reject a duplicate listener and defer inspection while terminal addresses are resolving. The check and insert share one lock. |
+| [reserve.shk](reserve.shk) | Reject a duplicate listener and defer jobs connections while terminal addresses are resolving. The check and insert share one lock. |
 
 A single-destination `--inspect` consumes that destination. An owner can
 open a fresh picker afterward. With `--jobs-endpoint` the explicit terminal
@@ -72,15 +80,15 @@ dependency only. CI checks the normal dependency graph.
    still fail here. A counter at the signing callback checks that rejection
    causes zero calls. The reply proof checks the actual returned variant
    and any follow-up permit.
-4. [The runner](../examples/policy.rs) requires all 25 named harnesses to
-   succeed and all 89 cover properties to be reachable, with counts checked
+4. [The runner](../examples/policy.rs) requires all 26 named harnesses to
+   succeed and all 95 cover properties to be reachable, with counts checked
    per harness. [Clippy](../clippy.toml) restricts raw identity loading,
    signing and login construction to the reviewed entry points. Rust tests
    exercise the parser, tabs, unsupported operations, clipboard queues,
    address normalization, and live owner, reader, and observer credentials.
 
 The application proofs vary launch facts even in combinations that the CLI
-rejects. They cover the six supported verbs, arbitrary numeric selectors
+rejects. They cover the six ordinary verbs, arbitrary numeric selectors
 including absence, both halves of an operation ID, job IDs and every Jobs
 reply class. The payloads for owner detail and reader summary are
 representative. Named selectors and unsupported wire operations have
@@ -88,6 +96,14 @@ concrete regression tests. Signing checks stop at the callback. Both signing
 and disclosure exercise a status handle derived from an unrestricted
 launch as well as one restricted at startup. A reader with owner credentials
 must still reject an owner request, owner detail or a lookup follow-up.
+
+`command_limits` independently checks command eligibility, rejection of
+Stop, and the lack of Start authority in both inspection factories. It
+varies the approved job and ready token, the candidate pair, and the
+cancellation flag. This harness stops at the signing callback. The live
+loopback test covers a changed pairing and a failed journal write, then
+submits a command and looks it up through a separate connection.
+The harness does not prove the complete transaction or journal durability.
 
 `observer_limits` varies the signer's observer job independently of the
 permit and of the request presented for signing. Rust supplies Shikaku

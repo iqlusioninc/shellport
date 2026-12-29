@@ -1,22 +1,24 @@
-//! Read one known job without acquiring an attachment. All requests use the
-//! experimental jobs envelope. A reference selects a job, never a permission.
-//! The UI receives display facts only. It cannot use a ready token, advance an
-//! output cursor, or submit an operation through this interface.
+//! Inspect a known job or review a new command using the experimental jobs
+//! envelope. A reference selects a job, never a permission. Inspection
+//! handles receive display facts only. They cannot submit a command, use a
+//! ready token, or advance an output cursor.
+
+pub use crate::authority::command::{CommandReview, Submission};
 
 use crate::{
     Args, Shellport, Wake, args,
-    authority::{Answer, Permit},
+    authority::{Answer, Permit, Signer},
     session,
 };
 use anyhow::{Context, Result, bail, ensure};
-use shellguard::tokio::Cancellation;
+use shellguard::tokio::{Cancellation, Link};
 use shellguard_client::{activity::Activity, login::Admission};
 use shellguard_protocol::{
     LoginReply, SessionRequest,
     jobs::{JobRef, OperationId, Request, State, Summary, Termination},
     pipe::Exit,
 };
-use std::{net::SocketAddr, sync::mpsc, thread};
+use std::{sync::mpsc, thread};
 
 /// Keep the reader on its own signed request path even after a denial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,12 +230,12 @@ impl Drop for Inspection {
 /// A fixed local destination and credential configuration. Resolution and
 /// authentication still run on each refresh, under the shared route lock.
 #[derive(Clone)]
-struct Target {
-    launch: args::Launch,
-    routes: crate::routes::Routes,
-    options: session::Options,
-    host: String,
-    port: u16,
+pub(crate) struct Target {
+    pub(crate) launch: args::Launch,
+    pub(crate) routes: crate::routes::Routes,
+    pub(crate) options: session::Options,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 /// Refresh the summary of one job. There is no operation for changing the
@@ -242,6 +244,12 @@ struct Target {
 /// ```compile_fail
 /// fn widen(reader: shellport::jobs::JobStatus) {
 ///     reader.inspect();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn submit(reader: shellport::jobs::JobStatus) {
+///     reader.command("build", &["make".into()], 60);
 /// }
 /// ```
 pub struct JobStatus(Target, JobRef);
@@ -255,6 +263,11 @@ pub struct JobInspection(Target, JobRef);
 pub struct OperationInspection(Target, OperationId);
 
 impl Args {
+    /// Whether the trusted picker may offer a new command for review.
+    pub fn permits_commands(&self) -> bool {
+        crate::authority::command::eligible(self.launch())
+    }
+
     /// Bind the destination before handing a narrower object to a view.
     /// A separate credential profile can share the pane's route reservations.
     pub fn jobs_at(&self, shell: Option<&Shellport>, host: String) -> Result<JobsEndpoint> {
@@ -279,6 +292,12 @@ impl Args {
 pub struct JobsEndpoint(Target);
 
 impl JobsEndpoint {
+    /// Freeze one literal argument vector and the selected pairing for
+    /// explicit local review. This reads public files and makes no connection.
+    pub fn command(self, name: &str, argv: &[String], seconds: u32) -> Result<CommandReview> {
+        CommandReview::new(self.0, name, argv, seconds)
+    }
+
     /// Select one job for summary queries.
     pub fn status(self, job: JobRef) -> Result<JobStatus> {
         JobStatus::permit(self.0.launch, job).context("Status unavailable for this launch")?;
@@ -341,7 +360,7 @@ impl Target {
     fn start(&self, permit: Permit, wake: Wake) -> Result<Inspection> {
         // Each worker gets its own consumable permit. Retries stay inside it.
         let routes = self.routes.clone();
-        let mut opts = self.options.clone();
+        let opts = self.options.clone();
         let host = self.host.clone();
         let port = self.port;
         let stop = Cancellation::default();
@@ -350,11 +369,10 @@ impl Target {
         thread::Builder::new()
             .name("job-inspect".into())
             .spawn(move || {
-                let answer = args::resolve(&host, port, &mut opts).and_then(|addr| {
-                    session::drive(async {
-                        let _route = routes.jobs(addr, &cancelled).await?;
-                        inspect(opts, addr, permit, &cancelled).await
-                    })
+                let answer = session::drive(async {
+                    let (_route, mut link, signer) =
+                        session::open_jobs(opts, &host, port, &routes, &cancelled).await?;
+                    inspect(&mut link, &signer, permit, &cancelled).await
                 });
                 if tx.send(answer).is_ok() {
                     wake();
@@ -381,12 +399,11 @@ impl Inspection {
 }
 
 async fn inspect(
-    opts: session::Options,
-    addr: SocketAddr,
+    link: &mut Link,
+    signer: &Signer,
     mut permit: Permit,
     stop: &Cancellation,
 ) -> Result<Snapshot> {
-    let (mut link, signer) = session::connect(opts, addr, stop).await?;
     loop {
         let admission = link
             .control(permit.request(), stop, |binding, nonce, op| {
