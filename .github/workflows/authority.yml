@@ -27,13 +27,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - name: Fetch pinned source revisions
         run: |
-          git clone --no-checkout https://github.com/iqlusioninc/shellguard.git deps/shellguard
-          git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
           git clone --no-checkout https://github.com/shikaku-lang/shikaku.git "$RUNNER_TEMP/shikaku"
           git -C "$RUNNER_TEMP/shikaku" checkout --detach "$(cat policy/shikaku.rev)"
           cargo fetch --locked --target x86_64-unknown-linux-gnu
@@ -78,14 +77,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: '1.100.0'
           components: rustfmt, clippy
-      - name: Fetch ShellGuard and check the build
+      - name: Check the build
         run: |
-          git clone --no-checkout https://github.com/iqlusioninc/shellguard.git deps/shellguard
-          git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
           cargo fmt --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
           cargo tree --locked --edges normal --all-features > "$RUNNER_TEMP/runtime.txt"

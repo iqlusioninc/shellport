@@ -1,0 +1,3 @@
+[submodule "deps/shellguard"]
+	path = deps/shellguard
+	url = https://github.com/iqlusioninc/shellguard.git
