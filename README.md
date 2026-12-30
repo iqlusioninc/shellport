@@ -314,8 +314,10 @@ With no host, the picker runs [`tailscale status --json`](https://tailscale.com/
 on a background thread. Use `--tailscale PATH` for a custom CLI. Type to
 filter, use Up and Down to select, Enter to connect, Escape to clear the
 filter, and F5 to refresh. The full selected IP must fit in the picker
-before Enter can connect. Holding Enter through login won't send a
-carriage return to the shell. Online peers come first. The list can include
+before Enter can connect. Manual entry wraps long addresses. If only the
+end fits you can still edit, but must enlarge the pane before connecting.
+Holding Enter through login won't send a carriage return to the shell.
+Online peers come first. The list can include
 devices with no ShellGuard listener. Each invocation uses one pairing.
 Selecting a peer changes the destination address only. Pass another
 `--config-dir` to use a different pairing.
@@ -375,27 +377,34 @@ Choose **Review job** to check the pairing, account, transport, limits,
 and exact arguments. In quoted values, `\x20` represents one space and
 `\\` represents one backslash. Long values wrap without adding a newline.
 **Run once** becomes available one system double-click interval after
-the review appears. It consumes that choice. Switching tabs or leaving
-the window before approval drops the review.
+the review appears. It consumes that choice. Moving or resizing the
+review pane cancels a held press and restarts the delay. Switching tabs
+or leaving the window before approval drops the review.
 
-**Save workflow** writes the name, literal arguments, and timeout in
-plaintext on this computer. Keep secrets out. Under **Workflows**, choose
+**Save workflow** opens a separate review of the name, literal arguments,
+and timeout. **Save locally** writes those fields in plaintext on this
+computer. Keep secrets out. Under **Workflows**, choose
 **Use** to load a new draft with an empty endpoint. Pick a destination
 and review it again. The template carries no identity or approval.
 One workflow describes one command on one listener. It cannot chain
 commands or schedule another run.
 
-**Journal** records the endpoint, account, transport, handshake, and
-operation ID before reservation. If that write fails, the client keeps
-the draft and stops before reserving. Review the draft again after
-correcting the problem. A start receipt adds the job reference.
-**Open** fills in the inspector without dialing. It restores the account
-and rejects a conflicting `-l`. Use the same transport and handshake
-when reopening a record. An embedded peer name cannot become a system
-DNS lookup through the journal.
-Choose **Inspect job** to request a fresh snapshot. If a reply was lost,
-look up the operation before deciding whether to try again. An unknown
-operation may already have run. Forgetting a record cannot stop a job.
+**Journal** records the endpoint, account, transport, handshake, server
+public key, SSH subject fingerprint and operation ID before reservation.
+If that write fails, the client keeps the draft and stops before reserving.
+Review the draft again after correcting the problem. A start receipt adds
+the job reference.
+
+**Open** shows the recorded choice without dialing. Use the original
+pairing, account, transport and handshake. A renewed SSH certificate for
+the same key can work if the server accepts it. A different server key,
+SSH subject or conflicting `-l` stops recovery. An embedded peer name
+cannot become a system DNS lookup through the journal.
+
+Choose **Inspect job** for a confirmed start or **Look up operation** if
+the start is uncertain. An unknown operation may already have run.
+**New selection** leaves the recorded choice and clears both fields.
+Forgetting a record cannot stop a job.
 
 The `local/` directory beside `config.toml` holds separate private files
 for workflows, the journal, and alert preferences. Use a configuration
@@ -405,11 +414,12 @@ evicts the oldest acknowledged start or explicit reservation refusal
 first. If all entries are uncertain, you must choose one to forget
 before submitting again.
 
-Early development builds wrote `local/journal.json` without an account
-or handshake. Shellport leaves those files untouched. Keep a private
-copy of that journal before moving it aside. Use its operation IDs
-with the original account, transport, and handshake to check outstanding
-submissions before trying them again.
+Shellport leaves older versions of `local/journal.json` with missing
+account, handshake or identity fields untouched. Keep a private copy
+before moving the file aside. Verify the original pairing and signing
+identity independently and use the saved operation IDs with the original
+account, transport and handshake to check outstanding submissions before
+trying them again.
 
 Try a disposable listener after building Shellport and the matching
 server as above. Run as an ordinary user.
@@ -458,6 +468,8 @@ Editing the reference authorizes at most a new summary request. Each
 signature and accepted reply is bound to its own request. See
 [local authority](policy/README.md) for the Shikaku policies and proofs.
 
+Check the full selector below the editing fields. It includes the effective
+UDP port and any explicit account, even when set with `-p` or `-l`.
 Each result shows the local receipt time. Press Refresh, F5, or Enter
 to request a new snapshot. Refresh keeps the first resolved address, server
 key, account and SSH subject. Choose Edit to make a new selection after a
@@ -495,9 +507,10 @@ next wire offset. **Tail only** means the displayed text starts after
 byte zero. Left and Right choose stdout and stderr. Scroll up to read or
 press End to return to the tail. Old bytes can still roll out while you read.
 
-A server retention gap stops the attachment. Review the two offered byte
-offsets before choosing **Skip gap and resume**. This clears the old view
-and makes a fresh signed request for the same job. If the listener address,
+A server retention gap stops the attachment. Review the endpoint, full
+job reference and both byte offsets before choosing **Skip gap and resume**.
+This clears the old view and makes a fresh signed request for the same
+job. If the listener address,
 paired server key, account or observer key changed, start a new observation.
 **Stop watching**
 clears the local view and leaves the command running. End of output says
@@ -516,6 +529,8 @@ a lease changes only the review. For limits over 30 seconds, choose **30 s**
 to shorten the local lease or keep the configured limit. **Decline** drops
 this offer. The action button spends it once. Depending on the operation,
 it reads **Listen here**, **Listen on peer**, **Send file**, or **Save file**.
+Look for quoted values when comparing paths. In quotes, each space
+appears as `\x20` and non-ASCII characters use `\u{…}` escapes.
 A forward can carry multiple connections during its lease. You can stop
 it from the same pane.
 
@@ -596,7 +611,9 @@ Returning to the same tab cannot revive an earlier clipboard request.
 
 Line breaks can submit commands. Shellport always asks for **Ctrl-Y**
 to send a multiline paste, even if the peer enables bracketed paste.
-**Escape** cancels it. Check that the native window title says
+**Escape** cancels it. The prompt counts the original UTF-8 bytes and
+how many Returns will be sent. CRLF counts as one Return. The prompt
+never displays the clipboard contents. Check that the native window title says
 `Shellport - Local paste prompt` before confirming. A remote program can
 imitate the text in the grid. Treat pasted text as input to that program
 even when it requests bracketed paste.
@@ -680,6 +697,7 @@ cargo clippy --locked --all-features --all-targets -- -D warnings
 typos
 cargo test --locked --no-default-features
 cargo test --locked
+cargo test --locked --all-features --bin shellport pixels_
 cargo test --locked --test loopback -- --ignored
 cargo test --release --locked --no-default-features --lib repaint_workloads -- --nocapture
 ```

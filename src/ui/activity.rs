@@ -16,7 +16,7 @@ use shellguard_client::{
     },
     workflow::{Completion, Phase, Run},
 };
-use std::rc::Rc;
+use shellport::Review;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Tone {
@@ -106,7 +106,7 @@ pub(crate) struct Board {
     selection: Option<Open>,
     // A tab slot can be reused after leaving Activity. An old pointer
     // callback cannot select its replacement, even on the same route.
-    visit: Rc<()>,
+    visit: Review,
     detail: Option<(usize, usize)>,
 }
 
@@ -118,7 +118,7 @@ impl Board {
             fresh: false,
             filter: 0,
             selection: None,
-            visit: Rc::default(),
+            visit: Review::default(),
             detail: None,
         }
     }
@@ -129,7 +129,7 @@ impl Board {
 
     pub(crate) fn retire_selection(&mut self) {
         self.selection = None;
-        self.visit = Rc::default();
+        self.visit.renew();
     }
 
     fn set_filter(&mut self, filter: usize, tx: &mut Tx) {
@@ -424,14 +424,14 @@ fn action(window: &mut Window, open: Open, tx: &mut Tx) {
 fn inbox_row(tab: Tab, item: &Item<'_>, board: &Board, width: f32) -> El {
     let key = item.key(0);
     let button = |title: &'static str, perform: fn(&mut Window, Tab, &mut Tx)| {
-        let visit = board.visit.clone();
+        let visit = board.visit.revision();
         super::button(title, false, move |w, tx| {
             if !focused(w) || w.activity.detail.is_some() {
                 return;
             }
             // The worker may have replaced a hint after the last frame.
             refresh(w);
-            if Rc::ptr_eq(&visit, &w.activity.visit) && flagged(w, tab) {
+            if w.activity.visit.accepts(visit, focused(w), flagged(w, tab)) {
                 perform(w, tab, tx);
             }
         })
@@ -509,7 +509,7 @@ fn item_row(index: usize, item: &Item<'_>, available: f32, board: &Board) -> El 
             item.host, item.name, item.kind
         ));
     if let Some(open) = item.open {
-        let visit = Rc::clone(&board.visit);
+        let visit = board.visit.revision();
         line = line
             .role("button")
             .checked(selection == Some(open))
@@ -517,8 +517,9 @@ fn item_row(index: usize, item: &Item<'_>, available: f32, board: &Board) -> El 
             .cursor(Cursor::Pointer)
             .hover(gray(21))
             .on_press(move |w: &mut Window, tx: &mut Tx| {
-                if Rc::ptr_eq(&visit, &w.activity.visit)
-                    && w.activity.detail.is_none()
+                if w.activity
+                    .visit
+                    .accepts(visit, focused(w), w.activity.detail.is_none())
                     && rows(w)
                         .iter()
                         .any(|row| row.open == Some(open) && row.visible(w.activity.filter))
@@ -800,7 +801,7 @@ fn detail(board: &Board, index: usize, number: usize, width: f32) -> El {
         .child(columns.w_full())
 }
 
-pub(crate) fn view(window: &Window, width: f32) -> El {
+pub(super) fn view(window: &Window, width: f32, fits: bool) -> El {
     let pad = if width >= 740. { 36. } else { 14. };
     let available = (width - 2. * pad).clamp(0., 1120.);
     let board = &window.activity;
@@ -820,12 +821,13 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
                 .items_center()
                 .child(label(action, 13., 500., 194))
         } else {
-            let visit = board.visit.clone();
+            let visit = board.visit.revision();
             super::button(action, false, move |w, _| {
-                if focused(w)
-                    && Rc::ptr_eq(&visit, &w.activity.visit)
-                    && w.alerts.control() == Some((action, problem))
-                {
+                if w.activity.visit.accepts(
+                    visit,
+                    focused(w) && w.can_review(Tab::Activity),
+                    w.alerts.control() == Some((action, problem)),
+                ) {
                     w.activity.retire_selection();
                     w.alerts.toggle();
                 }
@@ -834,6 +836,9 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
         let mut alerts = col().gap(5.).child(control);
         if let Some(problem) = problem {
             alerts = alerts.child(label(problem, 12., 500., 194).truncate_middle());
+        }
+        if !fits {
+            alerts = super::enlarge();
         }
         title = if available >= 320. {
             title.child(el().grow(1.)).child(alerts)
@@ -860,6 +865,8 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
         })
         .child(
             col()
+                // The callback and the path must both name this visit.
+                .key(format!("visit-{}", board.visit.revision()))
                 .w_full()
                 .max_w(1120.)
                 .gap(21.)

@@ -262,6 +262,44 @@ pub struct JobInspection(Target, JobRef);
 /// operation ID alone cannot designate a job for status delegation.
 pub struct OperationInspection(Target, OperationId);
 
+/// A journal choice can inspect only its own job or look up only its
+/// own operation. It never exposes a general-purpose endpoint.
+pub struct Recovery {
+    entry: crate::recipes::Entry,
+    target: Target,
+    query: Query,
+}
+
+impl crate::recipes::Entry {
+    /// Construct a local review. No file read, resolution, or enrollment.
+    pub fn recovery(&self, args: &Args) -> Result<Recovery> {
+        let mut target = args.jobs_at(None, self.destination(args)?)?.0;
+        let query = self
+            .job
+            .map_or(Query::Lookup(self.operation), Query::Inspect);
+        query.authorize(target.launch, false)?;
+        target.options.binding.destination = Some(std::sync::Arc::new(
+            crate::authority::Destination::recorded(self.pin, self.account.clone()),
+        ));
+        Ok(Recovery {
+            entry: self.clone(),
+            target,
+            query,
+        })
+    }
+}
+
+impl Recovery {
+    pub fn entry(&self) -> &crate::recipes::Entry {
+        &self.entry
+    }
+
+    pub fn refresh(&self, wake: Wake) -> Result<Inspection> {
+        self.target
+            .start(self.query.authorize(self.target.launch, false)?, wake)
+    }
+}
+
 impl Args {
     /// Whether the trusted picker may offer a new command for review.
     pub fn permits_commands(&self) -> bool {

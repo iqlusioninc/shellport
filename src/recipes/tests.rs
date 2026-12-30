@@ -25,6 +25,10 @@ fn operation(index: u8) -> OperationId {
 
 fn destination() -> Destination {
     Destination {
+        pin: OwnerPin {
+            peer: [4; 32],
+            subject: [5; 32],
+        },
         endpoint: "host:1234".into(),
         account: "alice".into(),
         route: Route::System,
@@ -106,6 +110,7 @@ fn lost_reply_or_late_worker_cannot_replace_a_receipt() -> Result<()> {
     assert_eq!(
         reopened.journal()?,
         [Entry {
+            pin: target.pin,
             endpoint: "host:1234".into(),
             account: "alice".into(),
             route: Route::Embedded,
@@ -161,7 +166,15 @@ fn recovery_preserves_account_port_and_handshake() -> Result<()> {
     store.begin(&destination(), operation(2))?;
     let classic = &store.journal()?[0];
     let hybrid = Args::parse_from(["shellport", "--ml-kem"]);
-    assert!(classic.destination(&hybrid).is_err());
+    assert!(classic.recovery(&hybrid).is_err());
+    let restricted = Args::parse_from([
+        "shellport",
+        "--status",
+        &JobRef([1; 16]).to_string(),
+        "host",
+    ]);
+    assert!(classic.recovery(&restricted).is_err());
+    assert!(classic.recovery(&Args::parse_from(["shellport"])).is_ok());
     Ok(())
 }
 
@@ -171,7 +184,7 @@ fn journal_never_infers_missing_or_ambiguous_destination_fields() -> Result<()> 
     store.begin(&destination(), operation(1))?;
     let path = store.directory.join(JOURNAL);
     let entries = serde_json::to_value(store.journal()?)?;
-    for missing in ["account", "handshake"] {
+    for missing in ["account", "handshake", "pin"] {
         let mut incomplete = entries.clone();
         incomplete[0].as_object_mut().unwrap().remove(missing);
         fs::write(&path, serde_json::to_vec(&incomplete)?)?;
@@ -196,6 +209,7 @@ fn retention_never_forgets_an_uncertain_attempt() -> Result<()> {
     let (_dir, store) = fixture()?;
     let entries: Vec<Entry> = (0..u8::try_from(MAX_ENTRIES)?)
         .map(|n| Entry {
+            pin: destination().pin,
             endpoint: "host:1234".into(),
             account: "alice".into(),
             route: Route::System,

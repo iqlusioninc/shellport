@@ -19,7 +19,8 @@ const POLICIES: [&str; 12] = [
     "destination",
     "resolution",
 ];
-const GATES: [(&str, u64); 9] = [
+const GATES: [(&str, u64); 10] = [
+    ("journal_identity", 4),
     ("observer_limits", 8),
     ("launch_limits", 6),
     ("job_signature", 7),

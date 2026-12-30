@@ -881,24 +881,67 @@ fn review_submit_and_lookup_one_command() -> Result<()> {
     let choice = review()?;
     assert_eq!(choice.argv(), ["/bin/echo", "two words", ""]);
     assert_eq!(choice.host(), demo.jobs_endpoint);
-    let (journal, recorded) = mpsc::sync_channel(1);
+    let temp = tempfile::tempdir()?;
+    let store = shellport::recipes::Store::at(temp.path().canonicalize()?.join("local"));
+    let disk = store.clone();
+    let destination = choice.destination();
     let (notify, rx) = wake();
-    let mut pending = choice.submit(notify, move |op| {
-        journal.send(op)?;
-        Ok(())
-    })?;
+    let mut pending = choice.submit(notify, move |op| disk.begin(&destination, op))?;
     rx.recv_timeout(timeout)?;
     let job = pending.poll().context("missing dispatch receipt")??;
-    let operation = recorded.try_recv()?;
+    // Reopen the unconfirmed receipt as if the app had lost the reply.
+    let entry = store.journal()?.pop().context("missing operation")?;
+    let operation = entry.operation;
     assert_eq!(pending.operation(), Some(operation));
     ensure!(pending.poll().is_none());
 
+    // Even the first request from a new window must check the recorded
+    // keys. In each case change exactly one identity after opening.
+    let (_other, target) = Demo::start(false, &["--empty-jobs"])?;
+    let other =
+        Args::try_parse_from(std::iter::once("shellport").chain(target.split_ascii_whitespace()))?;
+    let other_choice =
+        other
+            .jobs_at(None, demo.jobs_endpoint.clone())?
+            .command("test", &["true".into()], 30)?;
+    let original = review()?;
+    ensure!(original.peer() != other_choice.peer() && original.subject() != other_choice.subject());
+    for (profile, directory) in [
+        (&args, original.config_dir()),
+        (&other, other_choice.config_dir()),
+    ] {
+        let recovery = entry.recovery(profile)?;
+        let pin = Path::new(directory).join("peer.pub");
+        let restore = fs::read(&pin)?;
+        let replacement = if directory == original.config_dir() {
+            other_choice.config_dir()
+        } else {
+            original.config_dir()
+        };
+        fs::write(&pin, fs::read(Path::new(replacement).join("peer.pub"))?)?;
+        let (notify, rx) = wake();
+        let rejected = recovery.refresh(notify)?;
+        rx.recv_timeout(timeout)?;
+        fs::write(&pin, restore)?;
+        let result = rejected.poll().context("missing recovery result")?;
+        let error = result
+            .err()
+            .context("recovered with a different identity")?;
+        ensure!(error.to_string().contains("Journal pairing"), "{error:#}");
+    }
+
     let (notify, rx) = wake();
-    let inspection = endpoint()?.lookup(operation)?.refresh(notify)?;
+    let inspection = entry.recovery(&args)?.refresh(notify)?;
     rx.recv_timeout(timeout)?;
     let result = inspection.poll().context("missing lookup receipt")??;
     assert_eq!(result.job, job);
     // Start can be acknowledged before the first worker report.
     ensure!(result.streams.is_some() || result.state == "Dispatch possible");
+    store.update(operation, job, shellport::recipes::Outcome::Started)?;
+    let confirmed = store.journal()?.pop().context("missing start receipt")?;
+    let (notify, rx) = wake();
+    let inspection = confirmed.recovery(&args)?.refresh(notify)?;
+    rx.recv_timeout(timeout)?;
+    assert_eq!(inspection.poll().context("missing inspection")??.job, job);
     Ok(())
 }

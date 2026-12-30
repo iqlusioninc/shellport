@@ -318,6 +318,22 @@ impl Args {
         ))
     }
 
+    /// Describe an inspector or observer selector with the effective UDP
+    /// port and any explicit account, including -p and -l. Never resolve
+    /// DNS, read credentials or use this display string to select a target.
+    pub fn review_endpoint(&self, target: &str) -> Option<String> {
+        if target.len() > 512 || !target.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let mut options = self.options();
+        let host = split_user(target, &mut options).ok()?;
+        let (host, _) = explicit_port(host, self.port).ok()?;
+        Some(match options.user {
+            Some(user) => format!("{user}@{host}"),
+            None => host,
+        })
+    }
+
     pub fn target(&self) -> Option<&str> {
         self.host.as_deref()
     }

@@ -4,7 +4,6 @@
 use super::{Board, Open, Tab, View, Window};
 use shellguard_client::{activity::Activity, protocol::jobs::JobRef};
 use shellport::ActivityRevision;
-use std::rc::Rc;
 
 /// The output panel is pinned to one job for the life of this window.
 /// An ordinary inspection can switch jobs. A PTY can clear and report
@@ -45,7 +44,7 @@ impl Board {
         }
         // A queued press cannot acknowledge a fresh question in the
         // same row. Preserve keyboard navigation in unrelated rows.
-        self.visit = Rc::default();
+        self.visit.renew();
         if self.selection == Some(Open::Pane(tab)) {
             self.selection = None;
         }
@@ -148,12 +147,12 @@ mod tests {
         let mut board = Board::new(false);
         let issue = |id| Some(Cause::Job(JobRef([id; 16]), Activity::InputBlocked));
         board.update(Tab::Jobs, issue(1));
-        let previous = board.visit.clone();
+        let previous = board.visit.revision();
         board.selection = Some(Open::Pane(Tab::Jobs));
         assert!(!board.update(Tab::Jobs, issue(1)));
-        assert!(Rc::ptr_eq(&previous, &board.visit));
+        assert_eq!(previous, board.visit.revision());
         assert!(board.update(Tab::Jobs, issue(2)));
-        assert!(!Rc::ptr_eq(&previous, &board.visit));
+        assert_ne!(previous, board.visit.revision());
         assert!(board.selection.is_none());
         board.dismiss(Tab::Jobs);
         assert_eq!(board.pending().count(), 0);

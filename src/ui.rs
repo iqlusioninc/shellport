@@ -6,6 +6,8 @@ pub(super) mod activity;
 #[cfg(feature = "network")]
 pub(super) mod network;
 pub(super) mod output;
+#[cfg(test)]
+pub(crate) mod pixels;
 pub(super) mod tools;
 mod workflows;
 use rune::{
@@ -14,7 +16,7 @@ use rune::{
 };
 use shellport::{
     Args, Review, Revision, Shellport,
-    jobs::{Inspection, JobInspection, JobStatus, OperationInspection, Snapshot},
+    jobs::{Inspection, JobInspection, JobStatus, OperationInspection, Recovery, Snapshot},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -325,6 +327,7 @@ enum Selected {
     Reader(JobStatus),
     Owner(JobInspection),
     Operation(OperationInspection),
+    Journal(Box<Recovery>),
 }
 
 pub(super) struct Jobs {
@@ -374,13 +377,27 @@ impl Jobs {
             Selected::Reader(status) => status.refresh(wake),
             Selected::Owner(job) => job.refresh(wake),
             Selected::Operation(op) => op.refresh(wake),
+            Selected::Journal(recovery) => recovery.refresh(wake),
         }
     }
 
     fn edit(&mut self) {
         self.review.renew();
+        if matches!(self.selected, Some(Selected::Journal(_))) {
+            // A rejected recovery must never turn into a free-form retry
+            // of the same public identifiers without their identity pins.
+            self.endpoint = TextEdit::new("");
+            self.reference = TextEdit::new("");
+        }
         self.selected = None;
         self.view = View::Edit;
+    }
+
+    fn request(&mut self, args: &Args, wake: rune::Waker) {
+        self.view = match self.refresh(args, wake) {
+            Ok(pending) => View::Waiting(pending),
+            Err(error) => View::Error(error.to_string()),
+        };
     }
 
     pub fn editing(&self) -> bool {
@@ -442,7 +459,10 @@ impl Window {
     fn current_inspection(&self, ticket: Revision) -> bool {
         self.jobs.review.accepts(
             ticket,
-            self.active && self.tab == Tab::Jobs && !self.tools.modal(),
+            self.active
+                && self.tab == Tab::Jobs
+                && !self.tools.modal()
+                && self.can_review(Tab::Jobs),
             self.jobs.ready(),
         )
     }
@@ -458,11 +478,7 @@ impl Window {
             self.jobs.selected = None;
         }
         self.jobs.review.renew();
-        let request = self.jobs.refresh(&self.args, wake.clone());
-        self.jobs.view = match request {
-            Ok(pending) => View::Waiting(pending),
-            Err(error) => View::Error(error.to_string()),
-        };
+        self.jobs.request(&self.args, wake.clone());
     }
 }
 
@@ -496,7 +512,7 @@ fn rule() -> El {
     el().w_full().h(1.).fill(gray(54))
 }
 
-fn form(jobs: &Jobs) -> El {
+fn form(jobs: &Jobs, args: &Args) -> El {
     let ticket = jobs.review.revision();
     // Rune may borrow an editor to synchronize focus or selection without
     // changing its text. Bind submission to actual edits and this visit.
@@ -568,6 +584,13 @@ fn form(jobs: &Jobs) -> El {
         )
         .child(el().h(8.))
         .child(
+            if jobs.endpoint.text.trim().is_empty() && jobs.reference.text.trim().is_empty() {
+                el()
+            } else {
+                selector(jobs, args)
+            },
+        )
+        .child(
             row()
                 .w_full()
                 .items_center()
@@ -591,13 +614,75 @@ fn form(jobs: &Jobs) -> El {
         )
 }
 
-fn line(name: &'static str, value: &str) -> El {
+// Leave ordinary paths and explicit selectors as written. Reserve quotes
+// and backslashes for escapes, so no raw value can impersonate a literal.
+fn exact(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+    {
+        value.to_owned()
+    } else {
+        literal(value)
+    }
+}
+
+// Make boundaries, whitespace, non-ASCII scalars, and empty arguments
+// unambiguous even in fonts that render two different strings alike.
+fn literal(value: &str) -> String {
+    // Escape backslashes first so a literal `\x20` stays distinct.
+    format!("\"{}\"", value.escape_default()).replace(' ', "\\x20")
+}
+
+fn fact(name: &str, value: impl Into<String>) -> El {
     row()
         .w_full()
-        .items_center()
+        .gap(8.)
+        .child(label(name, 13., 450., 169).w(104.).wrap())
+        .child(
+            code(value)
+                .test_id(name)
+                .w(0.)
+                .min_w(0.)
+                .grow(1.)
+                .shrink()
+                .wrap_anywhere(),
+        )
+}
+
+fn endpoint_fact(args: &Args, target: &str) -> El {
+    let value = args
+        .review_endpoint(target)
+        .map_or_else(|| "Invalid endpoint".to_owned(), |target| exact(&target));
+    fact("Endpoint", value)
+}
+
+// Editors can pan horizontally. Show the same complete selector beside
+// both the initial request and subsequent refreshes. Only the trimmed
+// values are input to Jobs::refresh.
+fn selector(jobs: &Jobs, args: &Args) -> El {
+    if let Some(Selected::Journal(recovery)) = &jobs.selected {
+        return workflows::recorded(recovery.entry());
+    }
+    let id = jobs.reference.text.trim();
+    let kind = if !jobs.reader && id.len() == 64 {
+        "Operation"
+    } else {
+        "Job"
+    };
+    col()
+        .w_full()
         .gap(12.)
-        .child(label(name, 13., 450., 169).w(92.))
-        .child(code(value).shrink())
+        .child(endpoint_fact(args, jobs.endpoint.text.trim()))
+        .child(fact(
+            kind,
+            if id.len() > 64 {
+                "Invalid reference".into()
+            } else {
+                exact(id)
+            },
+        ))
 }
 
 fn report(data: &Snapshot, clock: &str) -> El {
@@ -630,7 +715,7 @@ fn report(data: &Snapshot, clock: &str) -> El {
                 } else {
                     code(value)
                 };
-                table = table.child(cell.grow(1.).shrink().w(0.));
+                table = table.child(cell.grow(1.).shrink().w(0.).min_w(0.).wrap_anywhere());
             }
             table
         };
@@ -660,16 +745,14 @@ fn report(data: &Snapshot, clock: &str) -> El {
     body
 }
 
-fn snapshot_body(jobs: &Jobs) -> El {
-    let mut title = row()
+fn snapshot_body(jobs: &Jobs, args: &Args) -> El {
+    let role = if jobs.reader { "Status only" } else { "Owner" };
+    let title = row()
         .w_full()
         .items_center()
-        .child(label("Job inspector", 24., 600., 245));
-    if !jobs.reader {
-        title = title
-            .child(el().grow(1.))
-            .child(label("Owner", 13., 500., 172));
-    }
+        .child(label("Job inspector", 24., 600., 245))
+        .child(el().grow(1.))
+        .child(label(role, 13., 500., 172).test_id("Role"));
     let mut body = col()
         .w_full()
         .max_w(670.)
@@ -677,25 +760,14 @@ fn snapshot_body(jobs: &Jobs) -> El {
         .child(title)
         .child(rule());
     if jobs.editing() {
-        body = body.child(form(jobs).key("selector"));
+        body = body.child(form(jobs, args).key("selector"));
     } else {
         let reference = jobs.reference.text.trim();
-        let mut facts = col()
-            .w_full()
-            .gap(12.)
-            .child(line("Endpoint", jobs.endpoint.text.trim()))
-            .child(line(
-                if reference.len() == 64 {
-                    "Operation"
-                } else {
-                    "Job"
-                },
-                reference,
-            ));
+        let mut facts = selector(jobs, args);
         if reference.len() == 64
             && let View::Result(snapshot, _) = &jobs.view
         {
-            facts = facts.child(line("Job", &snapshot.job.to_string()).key("resolved-job"));
+            facts = facts.child(fact("Job", snapshot.job.to_string()).key("resolved-job"));
         }
         let result = match &jobs.view {
             View::Result(snapshot, clock) => report(snapshot, clock).key("snapshot"),
@@ -712,12 +784,20 @@ fn snapshot_body(jobs: &Jobs) -> El {
                         s.inspect();
                     }
                 }))
-                .child(button("Edit", false, move |s, tx| {
-                    if s.current_inspection(ticket) {
-                        s.jobs.edit();
-                        tx.focus("reference", true);
-                    }
-                }));
+                .child(button(
+                    if matches!(jobs.selected, Some(Selected::Journal(_))) {
+                        "New selection"
+                    } else {
+                        "Edit"
+                    },
+                    false,
+                    move |s, tx| {
+                        if s.current_inspection(ticket) {
+                            s.jobs.edit();
+                            tx.focus("reference", true);
+                        }
+                    },
+                ));
         } else {
             actions = actions.child(button("Cancel", false, move |s, _| {
                 if s.jobs.review.accepts(
@@ -739,12 +819,93 @@ fn snapshot_body(jobs: &Jobs) -> El {
     body
 }
 
-fn inspector_column() -> El {
-    col().w_full().max_w(670.).gap(20.)
+// Leave room for the field labels and controls even in a split pane.
+// The scroll view can reveal more rows, never more columns.
+fn review_fits(width: f32, height: f32) -> bool {
+    width >= 360. && height >= 128.
 }
 
-pub(super) fn inspector(window: &Window) -> El {
-    let mut body = inspector_column();
+// At most one chooser can share a split with a terminal. The first
+// layout establishes its geometry without retiring the just-drawn keys.
+#[derive(PartialEq)]
+pub(super) struct ReviewLayout {
+    id: Tab,
+    rect: [f32; 4],
+    scale: f32,
+}
+
+impl Window {
+    pub(super) fn can_review(&self, tab: Tab) -> bool {
+        self.review_layout
+            .as_ref()
+            .is_some_and(|v| v.id == tab && review_fits(v.rect[2], v.rect[3]))
+    }
+}
+
+fn enlarge() -> El {
+    label("Enlarge the pane to review this choice.", 14., 500., 235)
+        .w_full()
+        .wrap_anywhere()
+}
+
+// Watch the outside of the viewport, independent of the keyed actions
+// inside. Rune reports a move, resize or change of backing scale here.
+// Retire the press even if a later layout restores identical coordinates.
+pub(super) fn review_panel(window: &Window, id: Tab, width: f32, height: f32) -> El {
+    let fits = review_fits(width, height);
+    let body = match id {
+        Tab::Activity => activity::view(window, width, fits),
+        Tab::Jobs if !fits => enlarge(),
+        Tab::Jobs => inspector(window),
+        Tab::Output => output::view(window, fits),
+        #[cfg(feature = "network")]
+        Tab::Network => network::view(window, fits),
+        _ => unreachable!(),
+    };
+    col()
+        .key(format!("review-pane-{}-{fits}", id.shortcut()))
+        .w_full()
+        .h(0.)
+        .min_h(0.)
+        .grow(1.)
+        .shrink()
+        .on_layout_tx(move |w: &mut Window, rect, tx| {
+            let layout = ReviewLayout {
+                id,
+                rect,
+                scale: tx.scale(),
+            };
+            let changed = w
+                .review_layout
+                .as_ref()
+                .is_some_and(|old| old.id == id && *old != layout);
+            w.review_layout = Some(layout);
+            if !changed {
+                tx.live_only();
+                return;
+            }
+            match id {
+                Tab::Activity => w.activity.retire_selection(),
+                Tab::Jobs => w.jobs.relayout(),
+                Tab::Output => {
+                    if let Some(panel) = &mut w.output {
+                        panel.relayout();
+                    }
+                }
+                #[cfg(feature = "network")]
+                Tab::Network => {
+                    if let Some(panel) = &mut w.network {
+                        panel.relayout();
+                    }
+                }
+                _ => (),
+            }
+        })
+        .child(body)
+}
+
+fn inspector(window: &Window) -> El {
+    let mut body = col().w_full().max_w(670.).gap(20.);
     if workflows::enabled(window) {
         body = body.child(workflows::navigation(window));
     }
@@ -761,16 +922,21 @@ pub(super) fn inspector(window: &Window) -> El {
         );
     }
     body = body.child(if window.jobs.inspecting() {
-        snapshot_body(&window.jobs)
+        snapshot_body(&window.jobs, &window.args)
     } else {
         workflows::body(&window.jobs)
     });
-    inspector_scroll(body)
-}
-
-fn inspector_scroll(body: El) -> El {
+    let review = window
+        .jobs
+        .previewing()
+        .then(|| window.jobs.review.revision());
     col()
-        .key("inspector")
+        // Never inherit a scrolled draft's position for a fresh decision.
+        .key(if let Some(rev) = review {
+            format!("review-{rev}")
+        } else {
+            "inspector".into()
+        })
         .w_full()
         .h(0.)
         .grow(1.)
@@ -783,4 +949,109 @@ fn inspector_scroll(body: El) -> El {
             stick_bottom: false,
         })
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use pixels::Viewport;
+
+    #[test]
+    fn pixels_distinguish_inspection_targets() {
+        let display = Viewport(448, 800, 1);
+        for (flag, action, name, len) in [
+            ("--inspect", "Inspect job", "Operation", 64),
+            ("--status", "Check status", "Job", 32),
+        ] {
+            for refresh in [false, true] {
+                let field = |suffix| {
+                    let mut w = Window::new(Args::parse_from([
+                        "shellport",
+                        "host",
+                        flag,
+                        &format!("{}{suffix}", "1".repeat(len - 1)),
+                    ]));
+                    w.active = true;
+                    if refresh {
+                        w.jobs.view = View::Error("Retry".into());
+                    }
+                    display.field(w, if refresh { "Refresh" } else { action }, name)
+                };
+                assert!(field("2") != field("3"));
+            }
+        }
+    }
+
+    #[test]
+    fn pixels_distinguish_the_role_when_refreshing_the_same_job() {
+        let role = |flag| {
+            let mut w = Window::new(Args::parse_from([
+                "shellport",
+                "host",
+                flag,
+                &"01".repeat(16),
+            ]));
+            w.active = true;
+            w.jobs.view = View::Error("Retry".into());
+            Viewport(448, 800, 1).field(w, "Refresh", "Role")
+        };
+        assert!(role("--status") != role("--inspect"));
+    }
+
+    #[test]
+    fn pixels_distinguish_account_and_effective_port_without_resolving_names() {
+        let paint = |user, port, target| {
+            let mut w = Window::new(Args::parse_from([
+                "shellport",
+                "-l",
+                user,
+                "-p",
+                port,
+                "--inspect",
+                &"1".repeat(32),
+                target,
+            ]));
+            w.active = true;
+            Viewport(448, 800, 1).field(w, "Inspect job", "Endpoint")
+        };
+        let before = paint("alice", "51822", "build.invalid");
+        assert!(before != paint("carol", "51822", "build.invalid"));
+        assert!(before != paint("alice", "51823", "build.invalid"));
+        assert!(before == paint("alice", "51823", "build.invalid:51822"));
+    }
+
+    #[test]
+    fn a_hidden_inspector_allows_neither_refresh_shortcuts_nor_old_clicks() {
+        let display = Viewport(448, 800, 1);
+        let mut w = Window::new(Args::parse_from(["shellport"]));
+        w.tab = Tab::Jobs;
+        w.active = true;
+        w.wake = Some(std::sync::Arc::new(|| {}));
+        let mut rt = display.runtime(w);
+        rt.on_key = Some(crate::on_key);
+        display.held_resize(&mut rt, "Inspect job", |rt| {
+            assert!(rt.find("Inspect job").is_none());
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Function(5),
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.);
+        });
+        assert!(rt.state.jobs.editing());
+        rt.set_viewport((448., 80.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("Inspect job").is_none());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Function(5),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.state.jobs.editing());
+        rt.set_viewport((448., 800.), 1.);
+        rt.frame(0.);
+        // A fresh click on the empty form can only reach a local error.
+        rt.click("Inspect job");
+        assert!(!rt.state.jobs.editing());
+    }
 }

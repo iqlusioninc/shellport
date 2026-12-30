@@ -15,6 +15,47 @@ may retain the link for a separately authorized lookup follow-up. A
 command worker keeps its link through one submission. The window receives
 events and scoped handles. It never gets a live link.
 
+## From a choice to a click
+
+**Authorization extends all the way to the pixels.** Bind the displayed
+facts, rendered control path, callback and eventual effect to one object.
+Two different actions can produce identical labels. Two different strings
+can produce identical glyphs. Either can defeat an otherwise correct
+authorization check.
+
+| Choice | What the user can review | What the handler uses |
+| --- | --- | --- |
+| Connect | Selected IP or complete manual address | The selected peer or the same ASCII buffer |
+| Inspect or refresh | Endpoint, role and full reference | A restricted status, inspection or lookup handle |
+| Save locally | Name, timeout and literal arguments | The frozen workflow with no endpoint |
+| Run once | Command, destination, pairing and credentials | The single-use command review |
+| Recover from journal | Original endpoint, account, route, handshake, peer, SSH subject and references | One pinned operation lookup or job inspection |
+| Skip a gap | Endpoint, full job ID and both offsets | The current observation's own gap receipt |
+| Start a service | Account, peer, service, direction, ports or file and size, credentials and lease | The original offer and selected lease |
+| Desktop alerts | Enable, cancel or disable | The current visit and local permission state |
+
+A form can pan while editing. Repeat the effective selection in a wrapping
+column before acting. Format the endpoint with the worker's parser, without
+resolving a name or enrolling a node. An omitted account still means the
+local account. The display string never becomes a new request. Explicit
+command-line launches retain their own authority.
+
+In Rune, watch the review pane outside the scrolling content. A pane
+move, resize or change of display scale renews the relevant revision.
+A pane smaller than 360 by 128 logical points asks for more room before
+new approvals. An existing worker keeps its independent lifetime.
+On the terminal grid the picker and paste prompt instead use their own
+fit checks. Zero cells suspend those decisions without resizing the PTY.
+
+The [pixel tests](../src/ui/pixels.rs) render ordinary windows without
+starting their workers. Change one fact, locate the value and action,
+and compare the value's painted region. Also change a neighboring field
+and require the original region to stay the same. Test held clicks with
+real pointer events and check the effect after release. CI exercises
+these tests with all features. Shikaku checks the decision given the
+facts. These examples check how Shellport presents and supplies them.
+Neither establishes legibility for every font, renderer or human reader.
+
 ## One input event
 
 The native window tracks activation even while the Jobs tab is visible.
@@ -97,7 +138,12 @@ values within the review column, including the peer key and file paths.
 Rune tests compare rendered pixels for distinct arguments and credential
 paths. During the first system double-click interval after drawing the
 review, **Run once** has no press handler. Its enabled replacement has a
-different key, so releasing a held press cannot activate it.
+different key, so releasing a held press cannot activate it. Changing
+the geometry or scale invalidates an armed press and restarts the delay.
+Save and journal approvals use the same transition.
+The Rune tests include the last byte of a full 32 KiB argument vector.
+The save and run reviews share the argument renderer. Each action
+consumes only its own kind of preview.
 
 The chooser invalidates a pending approval on edit, blur, or navigation.
 **Run once** consumes the reviewed command. The worker rechecks the peer
@@ -125,7 +171,16 @@ result. It never receives the upload ID or ready token. Dropping the handle
 cancels pending work locally. It cannot recall a sent request. An ambiguous
 receipt leaves the journal entry unresolved. Open it for an explicit lookup
 with fresh authentication using the recorded account, port, transport,
-and handshake. Only a definitive refusal of Reserve marks a record refused.
+handshake, WireGuard public key and SSH subject fingerprint. A confirmed
+start selects an inspection of that job instead. Each recovery checks the
+local identities before enrollment and checks them again when pinning its
+first resolved address. Refresh preserves that address for the handle's
+lifetime. Addresses can change between handles. The server still checks
+the current certificate. A local journal is a trusted file on the user's
+machine. It contains public references and identities, no private keys
+or command arguments.
+
+Only a definitive refusal of Reserve marks a record refused.
 An error during Stage or Start cannot make an unresolved record evictable.
 Shellport never automatically dispatches again.
 
