@@ -621,6 +621,27 @@ fn observer_rejects_credential_substitution() -> Result<()> {
         .stdin(Stdio::null())
         .status()?;
     ensure!(issued.success(), "could not certify the copied test key");
+    // This directory has no tailscale.authkey. Local role separation
+    // must reject the credentials before even reading an enrollment key.
+    #[cfg(feature = "tailscale")]
+    rejected(
+        Args::try_parse_from([
+            "shellport",
+            "--embedded-tailscale",
+            "--config-dir",
+            dir,
+            "--observe",
+            job,
+            "--observer-identity",
+            key,
+            "--jobs-endpoint",
+            "jobs:51822",
+            "-i",
+            &copy,
+            "terminal",
+        ])?,
+        "different SSH keys",
+    )?;
     rejected(
         Args::try_parse_from([
             "shellport",
@@ -758,6 +779,12 @@ fn embedded_picker_never_starts_cli_discovery() -> Result<()> {
     for mut pane in [first.new_tab(), first] {
         assert_eq!(pane.window_title(), "Shellport - Embedded Tailscale");
         assert!(pane.ready_to_capture());
+        assert!(
+            pane.frame()
+                .rows
+                .iter()
+                .any(|row| row.text.contains("experimental"))
+        );
         assert!(pane.can_close() && pane.selected_peer().is_none());
         assert!(!pane.key(Key::Enter, false, false, false));
         assert!(pane.key(Key::Text("demo@peer.invalid".into()), false, false, false));
@@ -848,7 +875,8 @@ fn review_submit_and_lookup_one_command() -> Result<()> {
     rx.recv_timeout(timeout)?;
     let error = failed.poll().context("missing record error")?.unwrap_err();
     ensure!(error.to_string().contains("No reservation sent"));
-    ensure!(failed.operation().is_some() && failed.poll().is_none());
+    ensure!(format!("{error:#}").contains("journal unavailable"));
+    ensure!(failed.operation().is_none() && failed.poll().is_none());
 
     let choice = review()?;
     assert_eq!(choice.argv(), ["/bin/echo", "two words", ""]);

@@ -814,10 +814,14 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
             .child(el().grow(1.))
             .child(label("Demo data", 13., 500., 190));
     } else if let Some((action, problem)) = window.alerts.control() {
-        let visit = board.visit.clone();
-        let mut alerts = col()
-            .gap(5.)
-            .child(super::button(action, false, move |w, _| {
+        let control = if window.alerts.saving() {
+            row()
+                .h(32.)
+                .items_center()
+                .child(label(action, 13., 500., 194))
+        } else {
+            let visit = board.visit.clone();
+            super::button(action, false, move |w, _| {
                 if focused(w)
                     && Rc::ptr_eq(&visit, &w.activity.visit)
                     && w.alerts.control() == Some((action, problem))
@@ -825,7 +829,9 @@ pub(crate) fn view(window: &Window, width: f32) -> El {
                     w.activity.retire_selection();
                     w.alerts.toggle();
                 }
-            }));
+            })
+        };
+        let mut alerts = col().gap(5.).child(control);
         if let Some(problem) = problem {
             alerts = alerts.child(label(problem, 12., 500., 194).truncate_middle());
         }

@@ -13,6 +13,7 @@ pub(crate) struct Alerts {
     wake: Option<Waker>,
     store: Option<Store>,
     pending: Option<Receiver<Permission>>,
+    saving: Option<Receiver<anyhow::Result<bool>>>,
     opted_in: bool,
     allowed: bool,
     error: Option<&'static str>,
@@ -67,7 +68,9 @@ impl Alerts {
 
     pub(crate) fn control(&self) -> Option<(&'static str, Option<&'static str>)> {
         self.wake.as_ref()?;
-        let title = if self.pending.is_some() {
+        let title = if self.saving() {
+            "Saving alert settings..."
+        } else if self.pending.is_some() {
             "Cancel alerts"
         } else if self.opted_in {
             "Turn off alerts"
@@ -77,7 +80,14 @@ impl Alerts {
         Some((title, self.error))
     }
 
+    pub(crate) fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
     pub(crate) fn toggle(&mut self) {
+        if self.saving() {
+            return;
+        }
         self.error = None;
         if self.pending.take().is_some() || self.opted_in {
             // Invalidate the old receiver before changing the preference.
@@ -92,15 +102,37 @@ impl Alerts {
     }
 
     fn save(&mut self, value: bool) {
-        if self
-            .store
-            .as_ref()
-            .is_some_and(|s| s.set_notifications(value).is_ok())
-        {
-            self.opted_in = value;
+        // Revocation applies immediately. Grant only after the worker
+        // confirms persistence, and never replay incidents from this gap.
+        self.allowed = false;
+        self.incident = false;
+        let (Some(store), Some(wake)) = (self.store.clone(), self.wake.clone()) else {
+            self.save_failed();
+            return;
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("shellport-alerts".into())
+            .spawn(move || {
+                let result = store.set_notifications(value).map(|()| value);
+                if tx.send(result).is_ok() {
+                    wake();
+                }
+            });
+        if worker.is_ok() {
+            self.saving = Some(rx);
         } else {
-            self.error = Some("Alert setting not saved");
+            self.save_failed();
         }
+    }
+
+    fn save_failed(&mut self) {
+        // Keep Turn off available to retry a failed revocation on disk.
+        self.error = Some(if self.opted_in {
+            "Off for now. Could not save setting."
+        } else {
+            "Alert setting not saved"
+        });
     }
 
     pub(crate) fn focus(&mut self, active: bool) {
@@ -124,8 +156,8 @@ impl Alerts {
         std::mem::take(&mut self.incident) && !active && self.allowed && !self.posted
     }
 
-    /// Driven by worker and permission callbacks, with no timer or replay
-    /// of incidents that happened before permission was granted.
+    /// Consume incidents before permission and storage replies. An incident
+    /// in the same batch as the grant predates its confirmation.
     pub(crate) fn poll(&mut self, active: bool, submitted: bool) -> bool {
         if self.take_notice(active, submitted) {
             let notice = Notification::new(ID, "Shellport").body("New activity to review.");
@@ -135,6 +167,18 @@ impl Alerts {
                 self.error = Some("Alerts unavailable");
                 return true;
             }
+        }
+        if let Some(rx) = &self.saving {
+            match rx.try_recv() {
+                Ok(Ok(value)) => {
+                    self.opted_in = value;
+                    self.allowed = value;
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => self.save_failed(),
+                Err(mpsc::TryRecvError::Empty) => return false,
+            }
+            self.saving = None;
+            return true;
         }
         let Some(rx) = &self.pending else {
             return false;
@@ -146,10 +190,11 @@ impl Alerts {
         };
         self.pending = None;
         if permission == Permission::Allowed {
-            if !self.opted_in {
+            if self.opted_in {
+                self.allowed = true;
+            } else {
                 self.save(true);
             }
-            self.allowed = self.opted_in;
         } else {
             self.allowed = false;
             self.error = Some(match permission {
@@ -165,6 +210,12 @@ impl Alerts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::Arc, time::Duration};
+
+    fn test_waker() -> (Waker, Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        (Arc::new(move || tx.send(()).unwrap()), rx)
+    }
 
     #[test]
     fn no_incident_replay_across_focus_or_consent() {
@@ -220,8 +271,10 @@ mod tests {
     fn successful_opt_in_is_persisted_and_explicitly_revocable() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::at(dir.path().canonicalize()?.join("local"));
+        let (wake, ready) = test_waker();
         let (tx, rx) = mpsc::channel();
         let mut a = Alerts {
+            wake: Some(wake),
             store: Some(store.clone()),
             pending: Some(rx),
             ..Alerts::default()
@@ -231,12 +284,64 @@ mod tests {
         assert!(!store.notifications()?);
         tx.send(Permission::Allowed)?;
         assert!(a.poll(false, true));
+        assert!(a.saving());
+        assert!(!a.take_notice(false, true));
+        ready.recv_timeout(Duration::from_secs(5))?;
+        assert!(a.poll(false, true));
+        assert!(!a.saving());
         assert!(store.notifications()?);
         assert!(!a.take_notice(false, false));
         assert!(a.take_notice(false, true));
+        a.incident(false);
         a.toggle();
+        assert!(a.saving());
+        assert!(!a.take_notice(false, true));
+        ready.recv_timeout(Duration::from_secs(5))?;
+        assert!(a.poll(false, false));
+        assert!(!a.saving());
         assert!(!a.take_notice(false, true));
         assert!(!store.notifications()?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_saves_keep_alerts_off_and_allow_retry() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("local");
+        std::fs::write(&path, b"not a directory")?;
+        let (wake, ready) = test_waker();
+        let mut a = Alerts {
+            wake: Some(wake),
+            store: Some(Store::at(path.clone())),
+            ..Alerts::default()
+        };
+        a.save(true);
+        ready.recv_timeout(Duration::from_secs(5))?;
+        assert!(a.poll(false, false));
+        assert!(!a.opted_in);
+        assert!(!a.allowed);
+        assert!(a.error.is_some());
+
+        // Simulate a previously granted setting whose store became
+        // unavailable before the user asked to withdraw consent.
+        a.allowed = true;
+        a.opted_in = true;
+        a.toggle();
+        assert!(!a.allowed);
+        assert!(a.saving());
+        ready.recv_timeout(Duration::from_secs(5))?;
+        std::fs::remove_file(&path)?;
+        a.toggle(); // The previous completion is still pending.
+        assert!(a.poll(false, false));
+        assert!(!a.allowed);
+        assert!(a.error.is_some());
+        assert_eq!(a.control().unwrap().0, "Turn off alerts");
+        a.toggle();
+        ready.recv_timeout(Duration::from_secs(5))?;
+        assert!(a.poll(false, false));
+        assert!(!a.opted_in);
+        assert!(!a.allowed);
+        assert!(a.error.is_none());
         Ok(())
     }
 }

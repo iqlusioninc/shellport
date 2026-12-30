@@ -466,27 +466,30 @@ impl Window {
     }
 }
 
-fn button(
-    title: impl Into<String>,
-    primary: bool,
-    press: impl Fn(&mut Window, &mut Tx) + 'static,
-) -> El {
-    let title = title.into();
+fn button_face(title: String, primary: bool) -> El {
     el().key(title.clone())
         .role("button")
         .label(title.clone())
-        .cursor(Cursor::Pointer)
         .h(32.)
         .px(15.)
         .center()
         .radius(6.)
         .fill(gray(if primary { 230 } else { 49 }))
+        .child(label(title, 13., 600., if primary { 16 } else { 237 }))
+}
+
+fn button(
+    title: impl Into<String>,
+    primary: bool,
+    press: impl Fn(&mut Window, &mut Tx) + 'static,
+) -> El {
+    button_face(title.into(), primary)
+        .cursor(Cursor::Pointer)
         .hover(gray(if primary { 255 } else { 67 }))
         .on_press(move |s: &mut Window, tx: &mut Tx| {
             tx.instant();
             press(s, tx);
         })
-        .child(label(title, 13., 600., if primary { 16 } else { 237 }))
 }
 
 fn rule() -> El {
@@ -736,15 +739,19 @@ fn snapshot_body(jobs: &Jobs) -> El {
     body
 }
 
+fn inspector_column() -> El {
+    col().w_full().max_w(670.).gap(20.)
+}
+
 pub(super) fn inspector(window: &Window) -> El {
-    let mut body = col().w_full().max_w(670.).gap(20.);
+    let mut body = inspector_column();
     if workflows::enabled(window) {
         body = body.child(workflows::navigation(window));
     }
     if window.args.embedded_tailscale() {
         body = body.child(
             label(
-                "Embedded Tailscale   /   New ephemeral node per connection",
+                "Embedded Tailscale (experimental)   /   New ephemeral node per connection",
                 13.,
                 500.,
                 193,
@@ -758,6 +765,10 @@ pub(super) fn inspector(window: &Window) -> El {
     } else {
         workflows::body(&window.jobs)
     });
+    inspector_scroll(body)
+}
+
+fn inspector_scroll(body: El) -> El {
     col()
         .key("inspector")
         .w_full()

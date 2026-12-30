@@ -252,6 +252,7 @@ impl Window {
         }
         if self.tab == Tab::Jobs {
             changed |= self.jobs.poll();
+            changed |= self.jobs.arm_review(tx);
         }
         if let Some(output) = self.output.as_mut() {
             changed |= output.poll();

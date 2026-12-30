@@ -1,13 +1,14 @@
 //! Local workflow templates and receipts for the experimental Jobs protocol.
 //!
 //! A template supplies literal arguments, never a destination or permission
-//! to submit them. The journal records only the endpoint, public identifiers,
-//! and what the submitter heard back. Opening it does no network I/O. Even
+//! to submit them. The journal records the endpoint, account, transport,
+//! public identifiers, and reply. Opening it does no network I/O. Even
 //! when the outcome is unknown, recovery begins with a new explicit lookup.
 //!
 //! All I/O is synchronous. Keep it off the paint path and keep separate
 //! documents so a journal update never reads or copies saved commands.
 
+use crate::{Args, args};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shellguard_protocol::{
@@ -17,6 +18,7 @@ use shellguard_protocol::{
     pipe::Command,
 };
 use std::{
+    fmt,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     os::unix::fs::DirBuilderExt,
@@ -80,6 +82,8 @@ impl Workflow {
 pub enum Outcome {
     Unknown,
     Started,
+    /// The listener explicitly refused the reservation before any Start.
+    Refused,
 }
 
 /// A transport selection, never an enrollment key or a live node.
@@ -100,11 +104,52 @@ impl Route {
     }
 }
 
+/// Keep the recorded handshake independent of this build's enabled features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Handshake {
+    WireGuard,
+    Hybrid,
+}
+
+impl Handshake {
+    pub(crate) fn selected(ml_kem: bool) -> Self {
+        if ml_kem {
+            Self::Hybrid
+        } else {
+            Self::WireGuard
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WireGuard => "WireGuard",
+            Self::Hybrid => "Tailscale hybrid",
+        }
+    }
+}
+
+impl fmt::Display for Handshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Public routing facts from a reviewed command. No signing or start authority.
+pub struct Destination {
+    pub(crate) endpoint: String,
+    pub(crate) account: String,
+    pub(crate) route: Route,
+    pub(crate) handshake: Handshake,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Record", into = "Record")]
 pub struct Entry {
     pub endpoint: String,
+    pub account: String,
     pub route: Route,
+    pub handshake: Handshake,
     pub operation: OperationId,
     pub job: Option<JobRef>,
     pub outcome: Outcome,
@@ -113,12 +158,30 @@ pub struct Entry {
 impl Entry {
     /// A tailnet name must never implicitly become a system DNS query.
     /// Opening a record also must not opt a new process into enrollment.
-    pub fn destination(&self, active: Route) -> Result<&str> {
+    /// Supply the recorded account inline unless a matching `-l` is active.
+    pub fn destination(&self, active: &Args) -> Result<String> {
+        check_destination(&self.endpoint, &self.account)?;
+        let options = active.options();
         ensure!(
-            self.route == active,
+            self.route == Route::selected(options.embedded_tailscale()),
             "Reopen Shellport with the recorded transport to inspect this entry"
         );
-        Ok(&self.endpoint)
+        ensure!(
+            self.handshake == Handshake::selected(options.ml_kem),
+            "Reopen Shellport with the {} handshake to inspect this entry",
+            self.handshake
+        );
+        if let Some(user) = options.user {
+            ensure!(
+                user == self.account,
+                "The -l account differs from this entry"
+            );
+            Ok(self.endpoint.clone())
+        } else {
+            let target = format!("{}@{}", self.account, self.endpoint);
+            ensure!(target.len() <= 512, "Use -l with the recorded account");
+            Ok(target)
+        }
     }
 }
 
@@ -128,7 +191,9 @@ impl Entry {
 #[serde(deny_unknown_fields)]
 struct Record {
     endpoint: String,
+    account: String,
     route: Route,
+    handshake: Handshake,
     operation: String,
     job: Option<String>,
     outcome: Outcome,
@@ -138,7 +203,9 @@ impl From<Entry> for Record {
     fn from(entry: Entry) -> Self {
         Self {
             endpoint: entry.endpoint,
+            account: entry.account,
             route: entry.route,
+            handshake: entry.handshake,
             operation: entry.operation.to_string(),
             job: entry.job.map(|job| job.to_string()),
             outcome: entry.outcome,
@@ -152,7 +219,9 @@ impl TryFrom<Record> for Entry {
     fn try_from(record: Record) -> Result<Self, Self::Error> {
         Ok(Self {
             endpoint: record.endpoint,
+            account: record.account,
             route: record.route,
+            handshake: record.handshake,
             operation: record.operation.parse()?,
             job: record.job.as_deref().map(str::parse).transpose()?,
             outcome: record.outcome,
@@ -241,10 +310,13 @@ impl Store {
         let list: Vec<Entry> = self.read(JOURNAL)?;
         ensure!(list.len() <= MAX_ENTRIES, "too many journal entries");
         for (i, entry) in list.iter().enumerate() {
-            check_endpoint(&entry.endpoint)?;
+            check_destination(&entry.endpoint, &entry.account)?;
             ensure!(
-                entry.job.is_some() || entry.outcome == Outcome::Unknown,
-                "missing job reference"
+                matches!(
+                    (entry.job, entry.outcome),
+                    (_, Outcome::Unknown) | (Some(_), Outcome::Started) | (None, Outcome::Refused)
+                ),
+                "job reference inconsistent with outcome"
             );
             ensure!(
                 list[..i]
@@ -258,8 +330,8 @@ impl Store {
 
     /// Persist the recovery reference *before* attempting a reservation.
     /// Failure must stop the caller from sending that reservation.
-    pub fn begin(&self, endpoint: &str, route: Route, operation: OperationId) -> Result<()> {
-        check_endpoint(endpoint)?;
+    pub fn begin(&self, destination: &Destination, operation: OperationId) -> Result<()> {
+        check_destination(&destination.endpoint, &destination.account)?;
         let guard = self.lock()?;
         let mut list = self.journal()?;
         ensure!(
@@ -270,15 +342,17 @@ impl Store {
             // Never silently drop the only reference to an uncertain attempt.
             let index = list
                 .iter()
-                .rposition(|e| e.outcome == Outcome::Started)
+                .rposition(|e| e.outcome != Outcome::Unknown)
                 .context("journal full of unknown outcomes, forget an entry first")?;
             list.remove(index);
         }
         list.insert(
             0,
             Entry {
-                endpoint: endpoint.to_owned(),
-                route,
+                endpoint: destination.endpoint.clone(),
+                account: destination.account.clone(),
+                route: destination.route,
+                handshake: destination.handshake,
                 operation,
                 job: None,
                 outcome: Outcome::Unknown,
@@ -290,6 +364,19 @@ impl Store {
     /// Preserve the original endpoint and job across every reply. Never
     /// resurrect a forgotten attempt or let a late update undo an acknowledgment.
     pub fn update(&self, operation: OperationId, job: JobRef, outcome: Outcome) -> Result<()> {
+        ensure!(
+            outcome != Outcome::Refused,
+            "a refused reservation has no job"
+        );
+        self.receipt(operation, Some(job), outcome)
+    }
+
+    /// Record an explicit reservation refusal. A lost reply stays unknown.
+    pub fn refused(&self, operation: OperationId) -> Result<()> {
+        self.receipt(operation, None, Outcome::Refused)
+    }
+
+    fn receipt(&self, operation: OperationId, job: Option<JobRef>, outcome: Outcome) -> Result<()> {
         let guard = self.lock()?;
         let mut list = self.journal()?;
         let entry = list
@@ -297,14 +384,14 @@ impl Store {
             .find(|e| e.operation == operation)
             .context("operation no longer recorded")?;
         ensure!(
-            entry.job.is_none_or(|old| old == job),
+            entry.job.is_none() || entry.job == job,
             "job reference changed"
         );
         ensure!(
             entry.outcome == Outcome::Unknown || outcome == entry.outcome,
             "stale receipt"
         );
-        entry.job = Some(job);
+        entry.job = job;
         entry.outcome = outcome;
         self.write(&guard, JOURNAL, &list)
     }
@@ -325,7 +412,8 @@ impl Store {
             Ok(_) => {}
         }
         let mut bytes = Vec::new();
-        keys::open_private(&path)?
+        keys::open_private(&path)
+            .with_context(|| format!("Check permissions and avoid symlinks in {}", path.display()))?
             .take(u64::try_from(MAX_BYTES)? + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX_BYTES, "{name} exceeds 256 KiB");
@@ -355,7 +443,12 @@ impl Store {
         let mut tmp = NamedTempFile::new_in(&self.directory)?;
         // Validate the complete owner-only path before writing anything.
         // Only fixed local filenames reach persist, never a workflow label.
-        keys::open_private(tmp.path())?;
+        keys::open_private(tmp.path()).with_context(|| {
+            format!(
+                "Check permissions and avoid symlinks in {}",
+                self.directory.display()
+            )
+        })?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         tmp.persist(self.directory.join(name))?;
@@ -364,10 +457,17 @@ impl Store {
     }
 }
 
-fn check_endpoint(endpoint: &str) -> Result<()> {
+fn check_destination(endpoint: &str, account: &str) -> Result<()> {
     ensure!(
-        (1..=512).contains(&endpoint.len()) && endpoint.bytes().all(|b| b.is_ascii_graphic()),
+        (1..=512).contains(&endpoint.len())
+            && endpoint.bytes().all(|b| b.is_ascii_graphic())
+            && !endpoint.contains('@')
+            && args::explicit_port(endpoint, 0)?.0 == endpoint,
         "invalid journal endpoint"
+    );
+    ensure!(
+        (1..=512).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid journal account"
     );
     Ok(())
 }

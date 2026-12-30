@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, SocketAddrV6, ToSocketAddrs},
     path::PathBuf,
 };
 
@@ -58,7 +58,7 @@ pub struct Args {
     /// Use this Tailscale CLI executable for discovery only.
     #[arg(long, value_name = "PATH")]
     pub(crate) tailscale: Option<PathBuf>,
-    /// Enroll one ephemeral Tailscale node per connection using DIR/tailscale.authkey.
+    /// Experimental. Enroll one ephemeral Tailscale node per connection using DIR/tailscale.authkey.
     #[cfg_attr(feature = "tailscale", arg(long, conflicts_with_all = ["tailscale", "list", "activity_demo"]))]
     #[cfg_attr(
         all(feature = "tailscale", feature = "network"),
@@ -578,6 +578,9 @@ fn tailnet_ports_match_the_restricted_service() -> Result<()> {
         "peer:8:9",
         "[100.64.0.1]",
         "[fd00::1%3]:42",
+        "[fe80::1%3]",
+        "[fe80::1%0]",
+        "[fe80::1%en0]",
         "127.0.0.1",
         "::ffff:127.0.0.1",
         "0.0.0.0",
@@ -610,17 +613,54 @@ pub(crate) fn split_user<'a>(target: &'a str, options: &mut Options) -> Result<&
 enum Endpoint<'a> {
     Address(SocketAddr),
     Name(&'a str, u16),
+    Scoped(&'a str, u16),
 }
 
 fn endpoint(host: &str, default_port: u16) -> Result<Endpoint<'_>> {
+    // Parse numeric scopes locally. Preserve interface names through
+    // review so only the native resolver can translate them to scope IDs.
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let (literal, suffix) = bracketed
+            .split_once(']')
+            .context("missing ] in IPv6 address")?;
+        let port = if suffix.is_empty() {
+            default_port
+        } else {
+            suffix
+                .strip_prefix(':')
+                .context("expected :port after IPv6 address")?
+                .parse()
+                .context("invalid UDP port")?
+        };
+        ensure!(port != 0, "specify a nonzero UDP port");
+        let Some((ip, zone)) = literal.split_once('%') else {
+            let ip = IpAddr::V6(
+                literal
+                    .parse()
+                    .context("expected a bracketed IPv6 address")?,
+            );
+            return Ok(Endpoint::Address(SocketAddr::new(ip, port)));
+        };
+        let ip = ip.parse().context("expected an IPv6 address")?;
+        ensure!(
+            !zone.is_empty() && !zone.contains(['%', ':', '[', ']']),
+            "invalid IPv6 zone"
+        );
+        if zone.bytes().all(|b| b.is_ascii_digit()) {
+            let scope = zone.parse().context("invalid IPv6 scope ID")?;
+            // Display would discard an explicit %0 before route checks.
+            if scope != 0 {
+                return Ok(Endpoint::Address(
+                    SocketAddrV6::new(ip, port, 0, scope).into(),
+                ));
+            }
+        }
+        return Ok(Endpoint::Scoped(literal, port));
+    }
     if let Ok(addr) = host.parse::<SocketAddr>() {
         return Ok(Endpoint::Address(addr));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(Endpoint::Address(SocketAddr::new(ip, default_port)));
-    }
-    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let ip = IpAddr::V6(ip.parse().context("expected a bracketed IPv6 address")?);
         return Ok(Endpoint::Address(SocketAddr::new(ip, default_port)));
     }
     let (name, port) = if let Some((name, port)) = host.rsplit_once(':') {
@@ -645,6 +685,7 @@ pub(crate) fn explicit_port(host: &str, default: u16) -> Result<(String, u16)> {
             Ok((addr.to_string(), addr.port()))
         }
         Endpoint::Name(name, port) => Ok((format!("{name}:{port}"), port)),
+        Endpoint::Scoped(literal, port) => Ok((format!("[{literal}]:{port}"), port)),
     }
 }
 
@@ -653,6 +694,11 @@ fn recovery_uses_the_reviewed_service() -> Result<()> {
     assert_eq!(explicit_port("build", 123)?, ("build:123".into(), 123));
     assert_eq!(explicit_port("build:321", 123)?, ("build:321".into(), 321));
     assert_eq!(explicit_port("::1", 123)?, ("[::1]:123".into(), 123));
+    for host in ["[fe80::1%3]", "[fe80::1%0]", "[fe80::1%en0]"] {
+        let expected = (format!("{host}:123"), 123);
+        assert_eq!(explicit_port(host, 123)?, expected);
+        assert_eq!(explicit_port(&expected.0, 456)?, expected);
+    }
     assert!(explicit_port("[::1]:0", 123).is_err());
     Ok(())
 }
@@ -667,6 +713,7 @@ pub(crate) fn tailnet(
     ensure!(!host.contains('%'), "unexpected zone in tailnet address");
     match endpoint(host, default_port)? {
         Endpoint::Name(name, port) => Ok((Target::parse(name, Some(port))?, port)),
+        Endpoint::Scoped(..) => anyhow::bail!("unexpected zone in tailnet address"),
         Endpoint::Address(addr) => {
             let ip = discovery::destination(addr.ip()).context("expected a unicast destination")?;
             Ok((
@@ -690,7 +737,7 @@ pub(crate) fn resolve(
     let host = split_user(target, &mut selected)?;
     let addr = match endpoint(host, default_port)? {
         Endpoint::Address(addr) => addr,
-        Endpoint::Name(name, port) => (name, port)
+        Endpoint::Name(name, port) | Endpoint::Scoped(name, port) => (name, port)
             .to_socket_addrs()?
             .next()
             .context("no address for host")?,
@@ -730,6 +777,10 @@ fn address_forms_do_not_require_tailscale() -> Result<()> {
         resolve("[fe80::1%3]:8000", PORT, &mut options)?,
         "[fe80::1%3]:8000".parse()?
     );
+    assert_eq!(
+        resolve("[fe80::1%3]", 123, &mut options)?,
+        "[fe80::1%3]:123".parse()?
+    );
     assert!(resolve("other@::1", PORT, &mut options).is_err());
     assert_eq!(options.user.as_deref(), Some("tony"));
     Ok(())
@@ -750,6 +801,12 @@ fn reject_bad_destinations_without_changing_login() -> Result<()> {
         "127.0.0.1:0",
         "127.0.0.1:65536",
         "[127.0.0.1]",
+        "[fe80::1%]",
+        "[fe80::1%3]:0",
+        "[fe80::1%3]bad",
+        "[fe80::1%4294967296]",
+        "[fe80::1%en0%3]",
+        "[127.0.0.1%3]",
         "::1:51821",
     ] {
         assert!(

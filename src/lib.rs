@@ -100,19 +100,29 @@ struct Latest {
 
 impl Latest {
     fn new(wake: Wake) -> Self {
+        let mut slot = Mailbox::default();
+        slot.history.present();
         Self {
-            slot: Arc::default(),
+            slot: Arc::new(Mutex::new(slot)),
             wake,
         }
     }
 
     fn publish(&self, update: Update) {
+        self.publish_update(update, false);
+    }
+
+    fn publish_update(&self, update: Update, resized: bool) {
         let mut slot = self.slot.lock().unwrap();
         // A failed connection, close, or confirmed detach ends the lifetime
         // of every hint, even if the terminal stays hidden indefinitely.
         let cleared = matches!(update, Update::Notice(_)) && slot.set_activity(None);
         if matches!(update, Update::Notice(_)) {
             slot.history.clear();
+        } else if resized {
+            // Retire the old coordinates and queue the replacement grid
+            // atomically. The pane must not acknowledge just the resize.
+            slot.history.retire_view();
         }
         let previous = slot.update.replace(update);
         drop(slot);
@@ -133,6 +143,7 @@ impl Latest {
     fn session(&self, mut size: (u16, u16)) -> impl FnMut(Event) -> anyhow::Result<()> {
         let mut last = None;
         move |event| {
+            let mut resized = false;
             match event {
                 Event::History(view) => {
                     if self.slot.lock().unwrap().history.receive(view) {
@@ -148,10 +159,8 @@ impl Latest {
                 }
                 Event::Screen(text) => last = Some(Arc::new(text)),
                 Event::Resized(confirmed) => {
-                    if size != confirmed {
-                        self.slot.lock().unwrap().history.retire_view();
-                        size = confirmed;
-                    }
+                    resized = size != confirmed;
+                    size = confirmed;
                 }
                 Event::Closed => {
                     self.publish(Update::Notice("Shell closed.".into()));
@@ -165,7 +174,9 @@ impl Latest {
                 }
             }
             if let Some(text) = &last {
-                self.publish(Update::Screen(size, Arc::clone(text)));
+                self.publish_update(Update::Screen(size, Arc::clone(text)), resized);
+            } else if resized {
+                self.slot.lock().unwrap().history.retire_view();
             }
             Ok(())
         }
@@ -219,6 +230,16 @@ pub struct Shellport {
     display: Display,
     size: (u16, u16),
     page: Page,
+}
+
+impl Drop for Shellport {
+    fn drop(&mut self) {
+        // The worker may outlive the pane and keep the mailbox allocated.
+        // Only the pane could give it a new presentation epoch.
+        if let Ok(mut slot) = self.latest.slot.lock() {
+            slot.history.retire_view();
+        }
+    }
 }
 
 impl Shellport {
@@ -484,6 +505,9 @@ impl Shellport {
         let activity_changed = self.poll_activity();
         let (update, history_changed) = {
             let mut slot = self.latest.slot.lock().unwrap();
+            if slot.update.is_some() || slot.history.changed {
+                slot.history.present();
+            }
             (
                 slot.update.take(),
                 std::mem::take(&mut slot.history.changed),
@@ -700,7 +724,10 @@ impl Shellport {
                 cursor = Some((suffix.len() as u16, 2));
                 lines.push(suffix.to_owned());
                 if self.args.embedded_tailscale() {
-                    lines.push("Embedded Tailscale    [user@]host[:port]    Esc clears".into());
+                    lines.push(
+                        "Embedded Tailscale (experimental)    [user@]host[:port]    Esc clears"
+                            .into(),
+                    );
                     lines.push(
                         "Enter connects with a new ephemeral node. No direct fallback.".into(),
                     );
@@ -752,7 +779,7 @@ impl Shellport {
             Page::Connecting(host) => {
                 lines.push(format!("Connecting to {host}    Esc cancels"));
                 if self.args.embedded_tailscale() {
-                    lines.push("Embedded Tailscale".into());
+                    lines.push("Embedded Tailscale (experimental)".into());
                 }
             }
             Page::Detaching => lines.push("Waiting for detach confirmation...".into()),
