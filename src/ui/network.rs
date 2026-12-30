@@ -1,7 +1,7 @@
 //! Local powerbox for one network service. Only the focused chooser can
 //! delegate. Retained callbacks hold a revision and a choice, never a plan.
 
-use super::{Tab, Window, button, code, gray, label, rule};
+use super::{Tab, Window, button, exact, fact, gray, label, rule};
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, Waker, col, el, row};
 use shellport::network::{Lease, Operation, Powerbox, Running, State, Summary};
 use shellport::{Review, Revision};
@@ -69,6 +69,10 @@ impl Panel {
         }
     }
 
+    pub(super) fn relayout(&mut self) {
+        self.review.renew();
+    }
+
     fn set(&mut self, state: State) {
         if !matches!(
             state,
@@ -105,7 +109,7 @@ impl Panel {
     fn lifetime(&self) -> El {
         let seconds = self.info.lease_seconds;
         if self.offer.is_none() || Lease::Short.seconds(&self.info) == seconds {
-            return field("Local lease", format!("{seconds} seconds"));
+            return fact("Local lease", format!("{seconds} seconds"));
         }
 
         // Changing duration is a local edit. Retire the previous button
@@ -128,6 +132,7 @@ impl Panel {
         };
         row()
             .key(format!("network-lease-{revision}"))
+            .test_id("Local lease")
             .items_center()
             .gap(8.)
             .child(label("Local lease", 13., 450., 175).w(112.))
@@ -179,32 +184,32 @@ impl Panel {
         let (title, first, second, caution) = match &info.operation {
             Operation::Local { listen, target } => (
                 "Local forward",
-                field(
+                fact(
                     "Local listener",
                     listener(match self.state {
                         Some(State::Listening(port)) => port,
                         _ => *listen,
                     }),
                 ),
-                field("Peer target", format!("127.0.0.1:{target}")),
+                fact("Peer target", format!("127.0.0.1:{target}")),
                 "Other local processes can use this listener to reach the peer's service.",
             ),
             Operation::Remote { listen, target } => (
                 "Reverse forward",
-                field("Peer listener", listener(*listen)),
-                field("Local target", format!("127.0.0.1:{target}")),
+                fact("Peer listener", listener(*listen)),
+                fact("Local target", format!("127.0.0.1:{target}")),
                 "Processes on the peer can reach this local service. Check the listening port on the peer.",
             ),
             Operation::Upload { path, bytes } => (
                 "Upload",
-                field("Local source", path),
-                field("Bytes", bytes.to_string()),
+                fact("Local source", exact(path)),
+                fact("Bytes", bytes.to_string()),
                 "This file will be sent to the peer. Keep the source unchanged until publication.",
             ),
             Operation::Download { path, bytes } => (
                 "Download",
-                field("Local destination", path),
-                field("Bytes", bytes.to_string()),
+                fact("Local destination", exact(path)),
+                fact("Bytes", bytes.to_string()),
                 "The peer supplies the file. An existing destination will never be replaced.",
             ),
         };
@@ -213,18 +218,18 @@ impl Panel {
             .max_w(640.)
             .gap(12.)
             .child(label(title, 22., 550., 247))
-            .child(field("Service", &info.name))
-            .child(field("Peer", format!("{}@{}", info.user, self.host)))
+            .child(fact("Service", exact(&info.name)))
+            .child(fact("Peer", format!("{}@{}", exact(&info.user), self.host)))
             .child(first)
             .child(second)
             .child(rule())
-            .child(field(
+            .child(fact(
                 "Handshake",
                 if info.hybrid { "Hybrid" } else { "WireGuard" },
             ))
-            .child(field("Pairing", &info.pairing))
-            .child(field("Identity", &info.identity))
-            .child(field("Certificate", &info.certificate))
+            .child(fact("Pairing", exact(&info.pairing)))
+            .child(fact("Identity", exact(&info.identity)))
+            .child(fact("Certificate", exact(&info.certificate)))
             .child(rule())
             .child(self.lifetime());
         let note = match &self.state {
@@ -272,20 +277,12 @@ fn listener(port: u16) -> String {
     }
 }
 
-// Keep complete paths visible, including the filename at the very end.
-fn field(name: &'static str, value: impl Into<String>) -> El {
-    row()
-        .w_full()
-        .gap(12.)
-        .child(label(name, 13., 450., 175).w(108.))
-        .child(code(value).w(0.).min_w(0.).grow(1.).wrap_anywhere())
-}
-
 fn current(window: &mut Window, revision: Revision) -> Option<&mut Panel> {
+    let fits = window.can_review(Tab::Network);
     let panel = window.network.as_mut()?;
     let focused =
         window.tab == Tab::Network && window.active && !window.tools.modal() && panel.focused;
-    let live = panel.offer.is_some()
+    let live = (fits && panel.offer.is_some())
         || (panel.worker.is_some()
             && matches!(panel.state, Some(State::Running | State::Listening(_))));
     panel
@@ -294,10 +291,13 @@ fn current(window: &mut Window, revision: Revision) -> Option<&mut Panel> {
         .then_some(panel)
 }
 
-pub(crate) fn view(window: &Window) -> El {
+pub(super) fn view(window: &Window, fits: bool) -> El {
     let Some(panel) = &window.network else {
         return el();
     };
+    if !fits && panel.offer.is_some() {
+        return super::enlarge();
+    }
     rune::memo(SCROLL, panel.review.revision(), || panel.body())
 }
 
@@ -308,5 +308,140 @@ pub(crate) fn key(event: &KeyEvent, tx: &mut Tx) {
         Key::Home => tx.scroll_to_y(SCROLL, 0.),
         Key::End => tx.scroll_to_bottom(SCROLL),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::pixels::Viewport;
+    use clap::Parser;
+    use shellport::Args;
+
+    fn offer(extra: &[&str]) -> Window {
+        let mut w = Window::new(Args::parse_from(
+            [
+                "shellport",
+                "--network",
+                "alice@127.0.0.1:51822",
+                "--network-dir",
+                "/net",
+                "--network-identity",
+                "/key",
+                "--name",
+                "preview",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        ));
+        w.active = true;
+        w.sync_focus();
+        w
+    }
+
+    #[test]
+    fn a_held_network_choice_cannot_cross_a_hidden_review() {
+        let mut w = offer(&["--upload", "/tmp/report", "--bytes", "42"]);
+        w.wake = Some(std::sync::Arc::new(|| {}));
+        let display = Viewport(560, 820, 1);
+        let mut rt = display.runtime(w);
+        display.held_resize(&mut rt, "Send file", |rt| {
+            assert!(rt.find("Send file").is_none())
+        });
+        assert!(rt.state.network.as_ref().unwrap().offer.is_some());
+        assert!(rt.state.network.as_ref().unwrap().worker.is_none());
+        rt.click("Decline");
+        assert!(rt.state.network.as_ref().unwrap().offer.is_none());
+    }
+
+    #[test]
+    fn pixels_distinguish_file_choices() {
+        let display = Viewport(480, 820, 1);
+        let field = |path| {
+            display.field(
+                offer(&["--upload", path, "--bytes", "42"]),
+                "Send file",
+                "Local source",
+            )
+        };
+        assert!(field("/tmp/local") == field("/tmp/local"));
+        assert!(
+            field("/tmp/local") != field("/tmp/local\u{fe0f}"),
+            "variation selector"
+        );
+        assert!(field("/tmp/é") != field("/tmp/e\u{301}"), "normalization");
+        let dest = |suffix| {
+            display.field(
+                offer(&[
+                    "--download",
+                    &format!("/tmp/{}{suffix}", "r".repeat(180)),
+                    "--bytes",
+                    "42",
+                ]),
+                "Save file",
+                "Local destination",
+            )
+        };
+        assert!(dest("a") != dest("b"));
+        let bytes = |n| {
+            display.field(
+                offer(&["--download", "/tmp/new", "--bytes", n]),
+                "Save file",
+                "Bytes",
+            )
+        };
+        assert!(bytes("4294967296") != bytes("4294967297"));
+    }
+
+    #[test]
+    fn pixels_distinguish_service_credentials_and_escaped_paths() {
+        let display = Viewport(420, 940, 1);
+        let credential = |path| {
+            display.field(
+                offer(&[
+                    "--network-certificate",
+                    path,
+                    "--upload",
+                    "/tmp/test",
+                    "--bytes",
+                    "42",
+                ]),
+                "Send file",
+                "Certificate",
+            )
+        };
+        assert!(credential("/tmp/sign key") != credential(r"/tmp/sign\x20key"));
+        let prefix = format!("/tmp/{}", "x".repeat(120));
+        assert!(credential(&format!("{prefix}1")) != credential(&format!("{prefix}2")));
+    }
+
+    #[test]
+    fn pixels_bind_both_loopback_ports_and_the_local_lease() {
+        let display = Viewport(420, 720, 2);
+        for (flag, action, listener, target) in [
+            ("-L", "Listen here", "Local listener", "Peer target"),
+            ("-R", "Listen on peer", "Peer listener", "Local target"),
+        ] {
+            let field = |from, to, name| {
+                display.field(
+                    offer(&[flag, &format!("127.0.0.1:{from}:127.0.0.1:{to}")]),
+                    action,
+                    name,
+                )
+            };
+            assert!(field(3001, 3002, listener) != field(3003, 3002, listener));
+            assert!(field(3001, 3002, target) != field(3001, 3003, target));
+            // A change elsewhere in the same panel must not satisfy a
+            // field-specific assertion.
+            assert!(field(3001, 3002, target) == field(3003, 3002, target));
+        }
+        let lease = |short| {
+            let mut w = offer(&["-L", "127.0.0.1:0:127.0.0.1:3000"]);
+            if short {
+                w.network.as_mut().unwrap().lease = Lease::Short;
+            }
+            display.field(w, "Listen here", "Local lease")
+        };
+        assert!(lease(true) != lease(false));
     }
 }

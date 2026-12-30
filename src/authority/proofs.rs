@@ -13,6 +13,37 @@ fn operation() -> OperationId {
     }
 }
 
+/// A new handle may resolve its first address again, but it may not
+/// adopt that listener's key or the current profile's signing subject.
+#[kani::proof]
+fn journal_identity() {
+    let pin = OwnerPin {
+        peer: kani::any(),
+        subject: kani::any(),
+    };
+    let peer: Hash = kani::any();
+    let subject: Hash = kani::any();
+    let [account, separate] = kani::any();
+    let ok = pin.accepts(peer, Fingerprint::Sha256(subject), account, separate);
+    assert_eq!(
+        ok,
+        account && separate && peer == pin.peer && subject == pin.subject
+    );
+    kani::cover!(ok, "original owner");
+    kani::cover!(
+        account && separate && subject == pin.subject && peer != pin.peer,
+        "different server"
+    );
+    kani::cover!(
+        account && separate && subject != pin.subject && peer == pin.peer,
+        "different subject"
+    );
+    kani::cover!(
+        !account && separate && subject == pin.subject && peer == pin.peer,
+        "different account"
+    );
+}
+
 fn intent() -> (Launch, bool, bool, bool, bool) {
     let [list, reader, inspect, separate, resume] = kani::any();
     let launch = Launch::symbolic([list, reader, inspect, separate, resume]);

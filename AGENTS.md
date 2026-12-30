@@ -15,9 +15,24 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
 
 **Shellport mediates delegation. ShellGuard enforces the resulting authority.**
 
+**Both the lifetime of the user's decision and the identity of its object
+must survive every intermediate representation.** Trace the choice from
+the pixels through the pointer gesture to the persisted receipt and the
+next process that opens it. At each [handoff](DESIGN.md#identity-and-lifetime),
+test what happens if the decision expires or the same name comes to
+refer to a different object.
+
 - **Authority follows object identity. Resolve names at admission, retain
   authority on the selected object, and make destruction revoke outstanding
   access. Reusing a name must never resurrect authority.**
+- **Authorization extends all the way to the pixels.** Render the facts
+  that distinguish two choices from the same object the action consumes.
+  Keep complete values reachable and escape ambiguous text. If the pane
+  cannot present the choice, withhold the action and its shortcuts.
+  Test a one-field change in the [rendered review](src/ui/pixels.rs)
+  and a press held across replacement or resize. Include long shared
+  prefixes and whitespace at line breaks. A policy proof covers the
+  decision given its inputs. It cannot tell what the user saw.
 - Carry the selected handle to the effect. Revoke pending callbacks on
   replacement, blur and changes to the choice. Bind both the rendered key
   and its handler to the original review. Never look up a replacement by
@@ -30,11 +45,6 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   account, credential, operation, and limits. Give the recipient only the
   handle needed for that task. A label, job reference, or preview grants
   nothing. Changing the target requires a new choice.
-- Authorization extends all the way to the pixels. Keep the full target,
-  credentials, arguments, and limits legible before the user commits.
-  Test what Rune paints for distinct choices, including long shared
-  prefixes and whitespace at line breaks. A policy proof covers the
-  decision given its inputs. It cannot tell what the user saw.
 - Check the exact request at each signature and match the reply to that
   request before showing data or authorizing the next step. A reader
   denied access to a job stays a reader. Never retry with owner authority.
@@ -86,8 +96,10 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   and review paths. Never fall back to the CLI, system DNS, or direct UDP.
 - Loading a workflow can edit a draft only. Consume the exact reviewed
   command once, persist the operation before reservation, and recover
-  uncertain outcomes through explicit lookup. Keep the journal separate
-  from saved arguments. Send only a generic attention signal to the OS.
+  uncertain outcomes through explicit lookup. Retain the reviewed server
+  key and SSH subject through restart. Test a different pairing at the
+  same address. Keep the journal separate from saved arguments. Send
+  only a generic attention signal to the OS.
 - Keep the experimental hybrid handshake off by default. Selecting it
   requires a build feature and a runtime request. Preserve the user's choice
   on errors. Test constrained paths before recommending nested tunnels.

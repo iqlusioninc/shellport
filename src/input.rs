@@ -127,6 +127,13 @@ impl Paste {
         self.0.contains(['\n', '\r'])
     }
 
+    // Describe the clipboard read without copying any of its text into
+    // the display. The encoder sends one Return for CRLF, CR or LF.
+    pub fn counts(&self) -> (usize, usize) {
+        let pairs = self.0.matches("\r\n").count();
+        (self.0.len(), self.0.matches(['\r', '\n']).count() - pairs)
+    }
+
     pub fn encode(&self, bracketed: bool) -> Zeroizing<Vec<u8>> {
         let text = &self.0;
         let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() + 12));

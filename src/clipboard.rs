@@ -24,11 +24,15 @@ pub(super) enum Deferred {
 
 // Pick the longest complete ASCII message that fits without scrolling.
 // Use the same decision for rendering and for accepting Ctrl-Y.
-fn confirmation(size: (u16, u16)) -> Option<&'static str> {
+fn confirmation(size: (u16, u16), paste: &Paste) -> Option<String> {
+    let (bytes, returns) = paste.counts();
+    let detail = format!("Bytes {bytes}   Returns {returns}");
+    let keys = "Ctrl-Y pastes. Esc cancels.";
     [
-        "Ctrl-Y to paste or Esc to cancel.\r\nLine breaks can run commands.\r\nAny queued typing was discarded.",
-        "Ctrl-Y to paste or Esc to cancel.\r\nLine breaks can run commands.",
-        "Ctrl-Y pastes. Esc cancels. Line breaks can run commands.",
+        format!("{keys}\r\n{detail}\r\nLine breaks can run commands.\r\nAny queued typing was discarded."),
+        format!("{keys}\r\n{detail}\r\nLine breaks can run commands."),
+        format!("{keys}\r\n{detail}   Can run commands."),
+        format!("{keys} {detail}   Can run commands."),
     ]
     .into_iter()
     .find(|message| fits(message, size))
@@ -55,11 +59,10 @@ impl Connection {
         // Even a one-line fallback may be wider than a minimized window.
         let fallback = |s: &'static str| &s[..s.len().min(usize::from(size.0))];
         let message = match self.deferred.front() {
-            Some(Deferred::Paste(_)) => {
-                confirmation(size).unwrap_or_else(|| fallback("Esc cancels. Enlarge window."))
-            }
-            _ if fits(rejected, size) => rejected,
-            _ => fallback("Paste rejected. Esc to return."),
+            Some(Deferred::Paste(paste)) => confirmation(size, paste)
+                .unwrap_or_else(|| fallback("Esc cancels. Enlarge window.").to_owned()),
+            _ if fits(rejected, size) => rejected.to_owned(),
+            _ => fallback("Paste rejected. Esc to return.").to_owned(),
         };
         let mut display = Display::default();
         let text = format!("\x1b[?25l{message}");
@@ -142,7 +145,7 @@ impl Shellport {
                 true,
                 text.multiline(),
                 ctrl_y,
-                confirmation(self.size).is_some(),
+                ctrl_y && !self.obscured && confirmation(self.size, text).is_some(),
             )
         {
             let bytes = text.encode(self.display.modes.paste);
@@ -218,6 +221,7 @@ pub(crate) mod tests {
             connection: Some(connection),
             display: Display::default(),
             size: (80, 10),
+            obscured: false,
             page: Page::Live,
         };
         app.set_focused(true);
@@ -355,6 +359,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn paste_summary_counts_encoded_returns_without_disclosing_clipboard_text() {
+        let (mut app, mut rx) = pane();
+        let value = "private\r\nβ\n\r";
+        assert!(app.paste(value));
+        let rows = &app.frame().rows;
+        assert!(
+            rows[1]
+                .text
+                .contains(&format!("Bytes {}   Returns 3", value.len()))
+        );
+        assert!(rows.iter().all(|r| !r.text.contains("private")));
+        assert!(app.key(Key::Text("y".into()), true, false, false));
+        keys(&mut rx, "private\rβ\r\r".as_bytes());
+    }
+
+    #[test]
     fn dragging_a_window_while_pasting_keeps_only_the_final_size() {
         let (mut app, mut rx) = pane();
         assert!(app.paste("one\ntwo"));
@@ -376,6 +396,10 @@ pub(crate) mod tests {
         assert!(app.frame().rows[0].text.contains("Ctrl-Y"));
         assert!(app.frame().rows[0].text.contains("Esc"));
 
+        app.resize(0, 2);
+        assert!(!app.key(Key::Text("y".into()), true, false, false));
+        assert!(app.paste_prompt_visible());
+        assert!(rx.try_recv().is_err());
         app.resize(1, 1);
         assert!(!app.key(Key::Text("y".into()), true, false, false));
         assert!(app.paste_prompt_visible());

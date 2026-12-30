@@ -172,7 +172,8 @@ impl Shellport {
     fn resize_inner(&mut self, cols: u16, rows: u16) -> bool {
         // An obscured window can briefly have no drawable cells. Shrinking
         // the remote PTY to 1x1 would discard the visible screen.
-        if cols == 0 || rows == 0 {
+        self.obscured = cols == 0 || rows == 0;
+        if self.obscured {
             return false;
         }
         let size = (cols.min(crate::MAX_COLS), rows.min(crate::MAX_ROWS));

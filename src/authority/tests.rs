@@ -127,6 +127,44 @@ fn no_surface_can_authorize_other_wire_operations() {
 }
 
 #[test]
+fn rejected_journal_identity_cannot_set_the_first_address() {
+    let original = || Peer {
+        addr: "127.0.0.1:51822".parse().unwrap(),
+        peer: [4; 32],
+        user: "builder".to_owned(),
+        subject: Fingerprint::Sha256([5; 32]),
+    };
+    let binding = Destination::recorded(
+        OwnerPin {
+            peer: original().peer,
+            subject: [5; 32],
+        },
+        original().user,
+    );
+    let other = "127.0.0.2:51822".parse().unwrap();
+    let wrong = Peer {
+        addr: other,
+        peer: [6; 32],
+        ..original()
+    };
+    assert!(binding.check(wrong, true).is_err());
+    assert!(binding.peer.get().is_none());
+    binding.check(original(), true).unwrap();
+    assert!(
+        binding
+            .check(
+                Peer {
+                    addr: other,
+                    ..original()
+                },
+                true
+            )
+            .is_err()
+    );
+    binding.check(original(), true).unwrap();
+}
+
+#[test]
 fn refreshing_an_inspection_or_observer_preserves_the_first_binding() {
     let binding = Destination::default();
     let first = || Peer {

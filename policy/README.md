@@ -80,8 +80,8 @@ dependency only. CI checks the normal dependency graph.
    still fail here. A counter at the signing callback checks that rejection
    causes zero calls. The reply proof checks the actual returned variant
    and any follow-up permit.
-4. [The runner](../examples/policy.rs) requires all 26 named harnesses to
-   succeed and all 95 cover properties to be reachable, with counts checked
+4. [The runner](../examples/policy.rs) requires all 27 named harnesses to
+   succeed and all 99 cover properties to be reachable, with counts checked
    per harness. [Clippy](../clippy.toml) restricts raw identity loading,
    signing and login construction to the reviewed entry points. Rust tests
    exercise the parser, tabs, unsupported operations, clipboard queues,
@@ -104,6 +104,14 @@ cancellation flag. This harness stops at the signing callback. The live
 loopback test covers a changed pairing and a failed journal write, then
 submits a command and looks it up through a separate connection.
 The harness does not prove the complete transaction or journal durability.
+
+`journal_identity` checks the local identity comparison used before a
+recovery connects. It varies both full server keys, both SSH subject
+fingerprints, the account match and role separation. The
+[destination rule](destination.shk) also checks the address when the
+handle binds its first resolved peer. The proof does not cover routing,
+storage or the review UI. Rust tests change each key independently,
+reject a stale press and recover both an operation and a confirmed job.
 
 `observer_limits` varies the signer's observer job independently of the
 permit and of the request presented for signing. Rust supplies Shikaku

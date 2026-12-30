@@ -131,11 +131,12 @@ impl Window {
     }
 
     pub(super) fn body(&self, size: (f32, f32)) -> El {
+        let height = size.1 - ui::BAR;
         let Some(pair) = self.visible_split() else {
-            return self.render_tab(self.tab, size.0);
+            return self.render_tab(self.tab, size.0, height);
         };
         let (axis, length) = if pair.stacked {
-            (col(), size.1 - ui::BAR)
+            (col(), height)
         } else {
             (row(), size.0)
         };
@@ -207,7 +208,12 @@ impl Window {
                         })
                         .child(ui::label("Expand", 11., 500., 166)),
                 );
-            let body = self.render_tab(id, width);
+            let pane_height = if pair.stacked {
+                length * weight
+            } else {
+                height
+            };
+            let body = self.render_tab(id, width, pane_height - 25.);
             let base = base.child(cap).child(body);
             if matches!(id, Tab::Terminal(_)) || active {
                 return base;
@@ -279,14 +285,10 @@ impl Window {
             .child(pane(pair.panes[1], 1. - pair.ratio))
     }
 
-    fn render_tab(&self, id: Tab, width: f32) -> El {
+    fn render_tab(&self, id: Tab, width: f32, height: f32) -> El {
         match id {
-            Tab::Jobs => ui::inspector(self),
-            Tab::Activity => ui::activity::view(self, width),
-            Tab::Output => ui::output::view(self),
-            #[cfg(feature = "network")]
-            Tab::Network => ui::network::view(self),
             Tab::Terminal(index) => self.terminal(index),
+            _ => ui::review_panel(self, id, width, height),
         }
     }
 

@@ -229,6 +229,8 @@ pub struct Shellport {
     connection: Option<Connection>,
     display: Display,
     size: (u16, u16),
+    // Keep the PTY's last nonzero size while the local grid has no cells.
+    obscured: bool,
     page: Page,
 }
 
@@ -254,6 +256,7 @@ impl Shellport {
             connection: None,
             display: Display::default(),
             size: (120, 36),
+            obscured: false,
             page: Page::Discovering,
         };
         if !app.args.permits_terminal() {
@@ -618,7 +621,11 @@ impl Shellport {
                     .is_some_and(|writer| writer.key(key, ctrl, alt, shift));
             }
             Page::Address { value, .. } => match key {
-                Key::Enter if !value.is_empty() && self.size.0 > 1 && self.size.1 >= 3 => {
+                Key::Enter
+                    if !self.obscured
+                        && !value.is_empty()
+                        && manual_width(self.size, value).is_some() =>
+                {
                     let host = value.clone();
                     self.connect(host);
                     return true;
@@ -654,7 +661,7 @@ impl Shellport {
                     let Some(peer) = matches(peers, filter).nth(*selected) else {
                         return false;
                     };
-                    if !address_visible(self.size, peer) {
+                    if self.obscured || !address_visible(self.size, peer) {
                         return false;
                     }
                     let host = peer.addr.to_string();
@@ -712,29 +719,40 @@ impl Shellport {
                 lines.push("Reading Tailscale peers...    Ctrl-L enters an address".into())
             }
             Page::Address { value, .. } => {
-                if cols < 2 || rows < 3 {
-                    lines[0] = "Enlarge to connect".into();
-                }
-                let prompt = "Connect   /   ";
-                let width = usize::from(cols).saturating_sub(1);
-                let line = format!("{prompt}{value}");
-                // This local editor accepts printable ASCII only. Always
-                // keep the end and insertion point visible at narrow widths.
-                let suffix = &line[line.len().saturating_sub(width)..];
-                cursor = Some((suffix.len() as u16, 2));
-                lines.push(suffix.to_owned());
-                if self.args.embedded_tailscale() {
-                    lines.push(
-                        "Embedded Tailscale (experimental)    [user@]host[:port]    Esc clears"
-                            .into(),
-                    );
-                    lines.push(
-                        "Enter connects with a new ephemeral node. No direct fallback.".into(),
-                    );
+                // Manual entry accepts printable ASCII only. Keep the
+                // insertion point on the last line even for a 512-byte
+                // address on a split grid. A clipped suffix is edit-only.
+                if let Some(width) = manual_width(self.size, value) {
+                    let prompt = "Connect   /   ";
+                    if prompt.len() + value.len() <= width {
+                        lines.push(format!("{prompt}{value}"));
+                    } else if value.is_empty() {
+                        lines.push(String::new());
+                    } else {
+                        for start in (0..value.len()).step_by(width) {
+                            lines.push(value[start..(start + width).min(value.len())].to_owned());
+                        }
+                    }
+                    cursor = Some((lines.last().unwrap().len() as u16, lines.len() as u16 - 1));
+                    if self.args.embedded_tailscale() {
+                        lines.push(
+                            "Embedded Tailscale (experimental)    [user@]host[:port]    Esc clears"
+                                .into(),
+                        );
+                        lines.push(
+                            "Enter connects with a new ephemeral node. No direct fallback.".into(),
+                        );
+                    } else {
+                        lines.push(
+                            "[user@]host[:port]    Enter connects    Esc returns to peers".into(),
+                        );
+                    }
                 } else {
-                    lines.push(
-                        "[user@]host[:port]    Enter connects    Esc returns to peers".into(),
-                    );
+                    lines[0] = "Enlarge to connect".into();
+                    let width = usize::from(cols.saturating_sub(1));
+                    let suffix = &value[value.len().saturating_sub(width)..];
+                    cursor = Some((suffix.len() as u16, 2));
+                    lines.push(suffix.to_owned());
                 }
             }
             Page::Picker {
@@ -809,6 +827,13 @@ impl Shellport {
     }
 }
 
+// Reserve a cursor cell and the same two header rows used by paint_page.
+// Use this calculation for the edit-only warning and the Enter handler.
+fn manual_width((cols, rows): (u16, u16), value: &str) -> Option<usize> {
+    let width = usize::from(cols.saturating_sub(1));
+    (rows >= 3 && width > 0 && value.len() <= width * usize::from(rows - 2)).then_some(width)
+}
+
 // The picker must display the complete address before Enter can use it.
 const PEER_ROW: u16 = 5;
 
@@ -867,6 +892,7 @@ mod tests {
             connection: None,
             display: Display::default(),
             size: (80, 10),
+            obscured: false,
             page: Page::Discovering,
         };
         let retired = port.latest.clone();
@@ -924,6 +950,7 @@ mod tests {
                 connection: None,
                 display: Display::default(),
                 size: (80, 10),
+                obscured: false,
                 page: Page::Discovering,
             };
             port.latest.publish(Update::Peers(vec![Endpoint {
@@ -938,19 +965,34 @@ mod tests {
                 port.key(Key::Text("100.64.0.5:2222".into()), false, false, false);
             }
             let too_small = if direct {
-                [(80, 2), (1, 10)]
+                [(80, 2), (1, 10), (2, 3), (15, 3), (0, 10), (80, 0)]
             } else {
-                [(80, 4), (20, 10)]
+                [(80, 4), (20, 10), (80, 5), (20, 6), (0, 10), (80, 0)]
             };
             for (cols, rows) in too_small {
                 port.resize(cols, rows);
-                if cols == 80 {
+                if cols == 80 && rows != 0 {
                     assert!(port.frame().rows[0].text.starts_with("Enlarge to connect"));
                 }
                 assert!(!port.key(Key::Enter, false, false, false));
                 assert!(port.can_close());
             }
+            // A transient zero-sized surface cannot reuse approval from
+            // the last visible frame, even if the PTY retains its size.
             port.resize(80, 10);
+            port.resize(0, 10);
+            assert!(!port.key(Key::Enter, false, false, false));
+            if direct {
+                port.resize(9, 4);
+                let shown = &port.frame().rows[2..4];
+                assert_eq!(
+                    format!("{}{}", shown[0].text.trim_end(), shown[1].text.trim_end()),
+                    "100.64.0.5:2222"
+                );
+            } else {
+                port.resize(21, 6);
+                assert!(port.frame().rows[5].text.contains("100.64.0.5"));
+            }
             port.key(Key::Enter, false, false, false);
             assert_eq!(port.tab_host(), Some("build-2"));
             assert!(matches!(&port.page, Page::Connecting(host) if host.starts_with("100.64.0.5")));
@@ -975,6 +1017,7 @@ mod tests {
             connection: None,
             display: Display::default(),
             size: (80, 10),
+            obscured: false,
             page: Page::Live,
         };
         let mut emit = latest.session(app.size);

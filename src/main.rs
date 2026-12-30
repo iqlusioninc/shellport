@@ -37,6 +37,7 @@ struct Window {
     block_repeat: bool,
     active: bool,
     jobs: ui::Jobs,
+    review_layout: Option<ui::ReviewLayout>,
     alerts: alerts::Alerts,
     activity: ui::activity::Board,
     tab: Tab,
@@ -108,6 +109,7 @@ impl Window {
             block_repeat: false,
             active: false,
             jobs: ui::Jobs::new(inspection),
+            review_layout: None,
             alerts: alerts::Alerts::default(),
             tab,
         }
@@ -501,7 +503,7 @@ fn on_key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
             || event.is_command('r')
             || (event.key == Key::Enter && !state.jobs.editing())
         {
-            if !tx.key_repeat() {
+            if state.can_review(Tab::Jobs) && !tx.key_repeat() {
                 state.inspect();
             }
         } else {
@@ -907,6 +909,7 @@ mod tests {
         assert!(rt.find("Terminal").is_none());
         assert!(rt.find("Inspect job").is_none());
         assert!(rt.find("Check status").is_some());
+        assert!(shows(&rt, "Status only"));
         for key in ["New job", "Workflows", "Journal", "Run once"] {
             assert!(rt.find(key).is_none());
         }

@@ -8,7 +8,7 @@
 //! All I/O is synchronous. Keep it off the paint path and keep separate
 //! documents so a journal update never reads or copies saved commands.
 
-use crate::{Args, args};
+use crate::{Args, args, authority::OwnerPin};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use shellguard_protocol::{
@@ -137,6 +137,7 @@ impl fmt::Display for Handshake {
 
 /// Public routing facts from a reviewed command. No signing or start authority.
 pub struct Destination {
+    pub(crate) pin: OwnerPin,
     pub(crate) endpoint: String,
     pub(crate) account: String,
     pub(crate) route: Route,
@@ -146,6 +147,7 @@ pub struct Destination {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Record", into = "Record")]
 pub struct Entry {
+    pub(crate) pin: OwnerPin,
     pub endpoint: String,
     pub account: String,
     pub route: Route,
@@ -155,11 +157,29 @@ pub struct Entry {
     pub outcome: Outcome,
 }
 
+pub(crate) fn peer_label(peer: &shellguard_protocol::Hash) -> String {
+    use fmt::Write;
+    let mut hex = String::with_capacity(2 * peer.len());
+    for byte in peer {
+        write!(hex, "{byte:02x}").expect("formatting into a String is infallible");
+    }
+    hex
+}
+
 impl Entry {
+    /// The same public identities shown during command review.
+    pub fn peer(&self) -> String {
+        peer_label(&self.pin.peer)
+    }
+
+    pub fn subject(&self) -> ssh_key::Fingerprint {
+        ssh_key::Fingerprint::Sha256(self.pin.subject)
+    }
+
     /// A tailnet name must never implicitly become a system DNS query.
     /// Opening a record also must not opt a new process into enrollment.
     /// Supply the recorded account inline unless a matching `-l` is active.
-    pub fn destination(&self, active: &Args) -> Result<String> {
+    pub(crate) fn destination(&self, active: &Args) -> Result<String> {
         check_destination(&self.endpoint, &self.account)?;
         let options = active.options();
         ensure!(
@@ -190,6 +210,7 @@ impl Entry {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    pin: OwnerPin,
     endpoint: String,
     account: String,
     route: Route,
@@ -202,6 +223,7 @@ struct Record {
 impl From<Entry> for Record {
     fn from(entry: Entry) -> Self {
         Self {
+            pin: entry.pin,
             endpoint: entry.endpoint,
             account: entry.account,
             route: entry.route,
@@ -218,6 +240,7 @@ impl TryFrom<Record> for Entry {
 
     fn try_from(record: Record) -> Result<Self, Self::Error> {
         Ok(Self {
+            pin: record.pin,
             endpoint: record.endpoint,
             account: record.account,
             route: record.route,
@@ -349,6 +372,7 @@ impl Store {
         list.insert(
             0,
             Entry {
+                pin: destination.pin,
                 endpoint: destination.endpoint.clone(),
                 account: destination.account.clone(),
                 route: destination.route,

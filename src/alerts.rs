@@ -218,6 +218,41 @@ mod tests {
     }
 
     #[test]
+    fn a_held_alert_choice_cannot_cross_visits() {
+        use crate::{Tab, Window};
+        use clap::Parser;
+        let mut w = Window::new(shellport::Args::parse_from(["shellport"]));
+        w.tab = Tab::Activity;
+        w.active = true;
+        // Cancelling a pending permission check exercises the same local
+        // chooser without posting, asking the OS or saving preferences.
+        let (_tx, rx) = mpsc::channel();
+        w.alerts.wake = Some(std::sync::Arc::new(|| {}));
+        w.alerts.pending = Some(rx);
+        let display = crate::ui::pixels::Viewport(720, 480, 1);
+        let mut rt = display.runtime(w);
+        rt.hooks.on_focus = Some(crate::on_focus);
+        rt.window_focus(true);
+        rt.frame(0.);
+        let (x, y) = rt.find("Cancel alerts").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        rt.window_focus(false);
+        rt.frame(0.);
+        rt.window_focus(true);
+        rt.frame(0.);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state.alerts.pending.is_some());
+        display.held_resize(&mut rt, "Cancel alerts", |rt| {
+            assert!(rt.find("Cancel alerts").is_none())
+        });
+        assert!(rt.state.alerts.pending.is_some());
+        rt.click("Cancel alerts");
+        assert!(rt.state.alerts.pending.is_none());
+    }
+
+    #[test]
     fn no_incident_replay_across_focus_or_consent() {
         let mut a = Alerts::default();
         assert!(a.control().is_none());

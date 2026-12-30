@@ -278,8 +278,42 @@ struct Peer {
     subject: Fingerprint,
 }
 
+/// Public identity of the server and the submitting SSH subject. Bind to
+/// keys rather than paths, so a renewed certificate can still recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerPin {
+    pub(crate) peer: Hash,
+    pub(crate) subject: Hash,
+}
+
+impl OwnerPin {
+    // The journal already fixed the endpoint. Resolve and pin its first
+    // address separately in Destination::check, as on a fresh inspection.
+    fn accepts(
+        &self,
+        peer: Hash,
+        subject: Fingerprint,
+        same_account: bool,
+        distinct: bool,
+    ) -> bool {
+        destination::allowed(
+            [
+                true,
+                self.peer == peer,
+                same_account,
+                Fingerprint::Sha256(self.subject) == subject,
+                distinct,
+            ],
+            [],
+            [],
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Destination {
+    journal: Option<(OwnerPin, String)>,
     peer: OnceLock<Peer>,
     known: OnceLock<(OperationId, JobRef)>,
 }
@@ -311,6 +345,13 @@ impl Resolution {
 }
 
 impl Destination {
+    pub(crate) fn recorded(pin: OwnerPin, account: String) -> Self {
+        Self {
+            journal: Some((pin, account)),
+            ..Self::default()
+        }
+    }
+
     fn follow(&self, next: Resolution) -> Option<Permit> {
         let first = *self.known.get_or_init(|| (next.operation, next.job));
         next.permit(first)
@@ -326,6 +367,12 @@ impl Destination {
         distinct: bool,
     ) -> Result<()> {
         ensure!(distinct, "Terminal and observer require different SSH keys");
+        if let Some((pin, account)) = &self.journal {
+            ensure!(
+                pin.accepts(peer, subject, user == account, distinct),
+                "Journal pairing or SSH subject changed. Reopen with the original keys."
+            );
+        }
         if let Some(first) = self.peer.get() {
             ensure!(
                 first.peer == peer && first.user == user && first.subject == subject,
@@ -336,6 +383,7 @@ impl Destination {
     }
 
     fn check(&self, candidate: Peer, distinct: bool) -> Result<()> {
+        self.check_local(candidate.peer, &candidate.user, candidate.subject, distinct)?;
         let approve = |original: &Peer| {
             destination::allowed(
                 [
@@ -349,12 +397,7 @@ impl Destination {
                 [],
             )
         };
-        // A refused role must never choose a destination. If two first
-        // logins race, compare both with the winner before releasing proof.
-        ensure!(
-            approve(&candidate),
-            "Terminal and observer require different SSH keys"
-        );
+        // If two first logins race, compare both with the winner.
         ensure!(
             approve(self.peer.get_or_init(|| candidate.clone())),
             "Job destination or identity changed. Review a new selection."

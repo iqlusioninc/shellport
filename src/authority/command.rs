@@ -2,7 +2,7 @@
 //! description come from the same encoder. Only this transaction gets the
 //! ready token, and only for a fresh start request on its original link.
 
-use super::{Permit, Signer, Surface, Verb, request};
+use super::{Fingerprint, HashAlg, OwnerPin, Permit, Signer, Surface, Verb, request};
 use crate::{
     Wake, args,
     jobs::Target,
@@ -20,7 +20,7 @@ use shellguard_protocol::{
 };
 use ssh_key::Certificate;
 use std::{
-    fmt::{self, Write},
+    fmt,
     path::Path,
     sync::{Arc, OnceLock, mpsc},
     thread,
@@ -91,6 +91,7 @@ pub struct CommandReview {
     route_host: String,
     pairing: Arc<Pairing>,
     peer: String,
+    subject: Hash,
     directory: String,
     private: String,
     certificate: String,
@@ -142,15 +143,17 @@ impl CommandReview {
         // redirect the approved command to another directory or account.
         let dir = options.directory()?;
         let (private, certificate) = options.paths(&dir);
+        let reviewed = Certificate::read_file(&certificate)?;
+        let Fingerprint::Sha256(subject) = reviewed.public_key().fingerprint(HashAlg::Sha256)
+        else {
+            bail!("Expected a SHA-256 subject fingerprint");
+        };
         let pairing = Arc::new(Pairing {
             peer: keys::peer(&dir)?,
             user: user.clone(),
-            certificate: Certificate::read_file(&certificate)?.to_bytes()?,
+            certificate: reviewed.to_bytes()?,
         });
-        let mut peer = String::new();
-        for byte in pairing.peer {
-            write!(&mut peer, "{byte:02x}")?;
-        }
+        let peer = crate::recipes::peer_label(&pairing.peer);
         options.user = Some(user);
         options.config_dir = Some(dir.clone());
         options.identity = Some(private.clone());
@@ -161,6 +164,7 @@ impl CommandReview {
             route_host,
             pairing,
             peer,
+            subject,
             directory: path_label(&dir)?,
             private: path_label(&private)?,
             certificate: path_label(&certificate)?,
@@ -184,6 +188,10 @@ impl CommandReview {
             account: self.user().to_owned(),
             route: Route::selected(self.embedded_tailscale()),
             handshake: Handshake::selected(self.target.options.ml_kem),
+            pin: OwnerPin {
+                peer: self.pairing.peer,
+                subject: self.subject,
+            },
         }
     }
 
@@ -199,6 +207,10 @@ impl CommandReview {
     /// Pinned remote WireGuard public key in hexadecimal.
     pub fn peer(&self) -> &str {
         &self.peer
+    }
+
+    pub fn subject(&self) -> Fingerprint {
+        Fingerprint::Sha256(self.subject)
     }
 
     pub fn identity(&self) -> &str {
