@@ -3,7 +3,8 @@
 Shellport is a native terminal for [ShellGuard](https://github.com/iqlusioninc/shellguard)
 built with [Rune](https://github.com/anomalyco/rune). Choose a Tailscale peer
 or connect directly to a host. Start a shell, detach, and pick it up again
-later from the same device.
+later from the same device. Read synchronized history, run a reviewed
+command on a Jobs listener, and keep its public reference for recovery.
 
 See [DESIGN.md](DESIGN.md) for the workspace, rendering, and authority model.
 
@@ -29,17 +30,52 @@ member again. The window remembers one pair at a time.
 | Focus the other pane | Cmd-] | Ctrl-Shift-] |
 | Needs attention | Cmd-Shift-A | Actions, Needs attention |
 | Output when available | Cmd-Shift-O | Ctrl-Shift-O |
-| Find on visible screen | Cmd-F | Ctrl-Shift-F |
+| Find in terminal and scrollback | Cmd-F | Ctrl-Shift-F |
+| Page through history | Shift-Page Up / Down | Shift-Page Up / Down |
+| Oldest row / live output | Shift-Home / End | Shift-Home / End |
 | Copy selection | Cmd-C | Ctrl-Shift-C |
 | Zoom terminal text | Cmd and + or - | Ctrl-Shift and + or - |
 
 **Reset zoom** in Actions restores 15 pt. Drag across cells to select
-text, double-click a token, or triple-click a row. Find and selection
-pin one visible screen while the live session continues. Find folds ASCII
-case and follows soft wraps. Enter and Shift-Enter move between matches.
-**Copy** copies plain text and returns to live output. Esc and **Done**
-return without copying. Losing window focus clears the frozen screen.
-Neither tool searches past repaints or sends keystrokes to the shell.
+text, double-click a token, or triple-click a row. Selection freezes the
+visible grid. Find freezes the live screen and requests its retained
+history. You can search the screen while the older rows load. Find folds
+ASCII case and follows soft wraps. Enter and Shift-Enter move between
+matches. **Copy** puts plain text on the clipboard. Esc and **Done**
+leave review without copying. Losing window focus ends review.
+
+## Scrollback
+
+Start the ordinary ShellGuard listener with `sgd --scrollback-lines 4096`
+to retain up to 4,096 physical rows per shell. The server default is zero.
+A client cannot turn retention on remotely. An older server or one with
+retention disabled still gives you the live screen.
+
+Shellport accepts up to 4,096 rows per pane by default. To request fewer,
+use `shellport --scrollback-lines 1000 HOST`, or save the following in
+`~/.config/shellport/config.toml` on macOS or Linux. If you set
+`XDG_CONFIG_HOME`, use that directory in place of `~/.config`.
+
+```toml
+scrollback_lines = 1000
+```
+
+The command line takes precedence. Zero disables history requests.
+Lowering your limit leaves the server's buffer intact for a later resume.
+The preferences file contains settings only. Shellport keeps the rows in
+memory for this attachment.
+
+Scroll with the wheel or trackpad over either terminal in a split. This
+leaves keyboard focus where it was. The tab shows **Loading** while it
+waits for a page and the distance above live output when space permits.
+New output leaves your reading position anchored until the server evicts
+that row. Esc or Shift-End returns to live output. Typing or pasting
+also returns to live output and uses the current terminal modes.
+
+History is plain text. The live grid keeps its colors. Alternate screens
+have no history. A reset, history clear, resize, or rekey discards the
+old view. If this happens during Find, dismiss the notice and reopen Find.
+After reattachment you can request whatever the server still retains.
 
 ## Activity
 
@@ -81,7 +117,39 @@ Shells can report their own status, including questions and progress.
 Treat a **PTY hint** as a claim by the remote program. Opening its row
 focuses the terminal without answering it. The Jobs row shows the receipt time
 and stays a snapshot until you refresh it in Jobs. Workflow history is
-in memory for this demo. ShellGuard does not submit or execute plans yet.
+in memory for this demo. The real [workflow builder](#run-a-job) submits
+one command at a time. The step diagrams remain examples.
+
+### Desktop alerts
+
+Choose **Enable desktop alerts** in Activity to request OS permission.
+Alerts start off. While the window is in the background, a new incident
+or submission result can produce one silent "New activity to review."
+Returning to the app clears it and rearms the next alert. No host, job
+name, command, or terminal content goes to the notification service.
+Choose **Turn off alerts** to stop. A successful submission still needs
+an inspection to learn how the command ended.
+
+Linux needs a desktop notification service. On macOS, use a signed app
+bundle with identifier `io.iqlusion.Shellport`. A loose binary launched
+with Cargo can still show Activity when system delivery is unavailable.
+
+For a local macOS test, run these commands from the repository root
+after fetching ShellGuard. They build an ad hoc signed test bundle.
+
+```sh
+cargo build --locked --features tailscale
+mkdir -p target/Shellport.app/Contents/MacOS
+cp macos/Info.plist target/Shellport.app/Contents/
+cp target/debug/shellport target/Shellport.app/Contents/MacOS/
+codesign --force --sign - target/Shellport.app
+open target/Shellport.app
+```
+
+Use `open target/Shellport.app --args --embedded-tailscale` to launch
+the bundle in embedded mode. Quit any running copy first. To include
+Network, build with `--features tailscale,network` and copy the sibling
+`shellport-network` executable into `Contents/MacOS` before signing.
 
 ## Terminals and jobs
 
@@ -163,17 +231,20 @@ open a scrolling terminal alongside a real, short-lived command.
 ```sh
 cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin sgd
 target/debug/shellport-demo --sgd deps/shellguard/target/debug/sgd \
-    --sg deps/shellguard/target/debug/sg --jobs --launch --rate 20 --burst 1
+    --sg deps/shellguard/target/debug/sg --jobs --launch --rate 20 --burst 1 \
+    --scrollback-lines 1000
 ```
 
-1. Press Cmd-2. The demo fills in the dedicated jobs endpoint and job
+1. Let the counter pass 100. Scroll up, then use Find to look for
+   `0000000020`. Leave Find and press Shift-End to see the latest line.
+2. Press Cmd-2. The demo fills in the dedicated jobs endpoint and job
    reference. The inspector requests a snapshot the first time you open it.
-2. Press Refresh. The sample writes a line to stdout each second and a
+3. Press Refresh. The sample writes a line to stdout each second and a
    checkpoint to stderr every ten seconds. Watch the buffered offsets grow.
    The sent offsets should remain zero.
-3. Press Cmd-1. The line counter should have advanced. Return to Jobs
+4. Press Cmd-1. The line counter should have advanced. Return to Jobs
    after two minutes and refresh to see the exit report and final sizes.
-4. Close the window to stop the demo. The launcher also stops after ten
+5. Close the window to stop the demo. The launcher also stops after ten
    minutes or on Ctrl-C.
 
 Add `--question` to the launcher command to have the scrolling program
@@ -257,6 +328,79 @@ Ctrl-] requests detach. Wait for confirmation, then use the displayed
 Escape while connecting abandons the local attempt. Closing the window
 also drops the client. Check `sg sessions` after an uncertain login or
 detach before starting another shell.
+
+### Embedded Tailscale
+
+For a direct tailnet peer, Shellport can run its own userspace node
+through [ShellGuard's embedded client](https://github.com/iqlusioninc/shellguard#embedded-tailscale-client).
+Neither the SDK nor enrollment is enabled by default. The existing
+`--tailscale PATH` option selects the discovery CLI only.
+
+Place a Tailscale auth key in `tailscale.authkey` in the ShellGuard
+pairing directory, alongside `private.key`. Use a private regular file
+with mode 0600. Keep the key out of shell arguments and workflow drafts.
+Allow the node to reach the selected host and UDP port in tailnet policy.
+Keep the normal ShellGuard pairing, SSH identity, and certificate.
+
+```sh
+cargo run --locked --features tailscale -- --embedded-tailscale tony@build
+```
+
+Omit the destination for manual entry. Shellport uses the embedded
+node's map for peer names. It never sends them to local DNS, invokes
+the discovery CLI, or falls back to a system socket. Use a peer name
+or direct tailnet IP. This mode excludes subnet routes, `--list`, and
+the separate Network service worker.
+
+**Each connection enrolls a new ephemeral node.** This includes a new
+tab, reconnect, inspection, observation, and job submission. Registration
+can consume a one-off key even if login fails. For repeated connections
+use fresh keys or a short-lived reusable key with narrowly scoped access.
+Cancelling disconnects the local client. It cannot undo registration.
+
+### Run a job
+
+Choose **Jobs > New job** in an owner window. Supply a dedicated
+`sgd --jobs` endpoint, a name, a timeout in seconds, and an executable.
+Use **Add argument** once per argument. Spaces stay inside the field,
+an empty field means an empty argument, and Shellport adds no shell.
+Choose **Review job** to check the pairing, account, transport, limits,
+and exact arguments. **Run once** consumes that choice. Switching tabs
+or leaving the window before approval drops the review.
+
+**Save workflow** writes the name, literal arguments, and timeout in
+plaintext on this computer. Keep secrets out. Under **Workflows**, choose
+**Use** to load a new draft with an empty endpoint. Pick a destination
+and review it again. The template carries no identity or approval.
+One workflow describes one command on one listener. It cannot chain
+commands or schedule another run.
+
+**Journal** records the endpoint, transport, and operation ID before reservation.
+If that write fails, the client stops before reserving. A start receipt
+adds the job reference. **Open** fills in the inspector without dialing.
+Use the same transport when reopening a record. An embedded peer name
+cannot become a system DNS lookup through the journal.
+Choose **Inspect job** to request a fresh snapshot. If a reply was lost,
+look up the operation before deciding whether to try again. An unknown
+operation may already have run. Forgetting a record cannot stop a job.
+
+The `local/` directory beside `config.toml` holds separate private files
+for workflows, the journal, and alert preferences. Up to 64 workflows and
+128 receipts fit, subject to a 256 KiB limit per document. The journal
+evicts the oldest acknowledged start first. If all entries are uncertain,
+you must choose one to forget before submitting again.
+
+Try a disposable listener after building Shellport and the matching
+server as above. Run as an ordinary user.
+
+```sh
+target/debug/shellport-demo --empty-jobs --launch --sgd deps/shellguard/target/debug/sgd
+```
+
+Copy the printed Jobs endpoint into **New job**. Try the name `hello`,
+timeout `30`, executable `/bin/echo`, and one argument `hello world`.
+Start a fresh demo for the next job. Loopback journal records can
+outlive the demo's temporary pairing.
 
 ### Inspect a job
 
@@ -470,7 +614,7 @@ previous layout. Layouts with no visible cells leave the PTY size alone.
 
 V0.1 describes differences between serialized repaints. A change to an
 escape sequence can shift many cells. After reassembly, Shellport decodes
-the latest validated image using the same `iq-vt100` 0.18.0 as the server.
+the latest validated image using the same in-tree `iq-vt100` as the server.
 It still visits every cell of that image. Row equality includes colors,
 attributes, line wrapping, trailing padding, and positioned Unicode
 clusters. Unchanged rows keep their `Arc`,
@@ -521,7 +665,8 @@ cargo test --release --locked --no-default-features --lib repaint_workloads -- -
 
 The version-specific check uses rustup with the minimum toolchain installed.
 The loopback tests use both binaries built above or the paths in
-`SHELLPORT_SGD` and `SHELLPORT_SG`. They check idle and scrolling resizes,
+`SHELLPORT_SGD` and `SHELLPORT_SG`. They check idle history reads,
+reattachment with different viewer limits, idle and scrolling resizes,
 ordered paste through PTY echo, detach receipts, reattachment, a duplicate
 destination in a second tab, owner and reader inspection, and an observer
 reading both streams beside a live shell. The observer test then asks
@@ -541,7 +686,15 @@ cargo build --locked --manifest-path deps/shellguard/Cargo.toml --bin sg --bin s
 cargo test --locked --all-features --test network -- --ignored
 ```
 
-To capture the Activity overview with the software renderer, run
+Use the CPU renderer to capture the Jobs builder with a local example.
+The fixture skips setup, so it neither enrolls a node nor reads a pairing.
+
+```sh
+cargo test --locked --bin shellport capture_workflow_builder -- --ignored
+```
+
+The fixture writes `docs/workflow.png`. To capture the Activity overview
+with the software renderer, run
 
 ```sh
 RUNE_CPU_FIRST=only cargo run --locked --features snapshots -- --activity-demo \
@@ -563,10 +716,11 @@ in real time, so the exact lines will vary.
 
 ## Scope
 
-Shellport supports ShellGuard shells, inspection, read-only output,
-and optional private network services.
-Local PTYs, SSH transport, job submission outside the fixture, persistent
-history, and full IME support remain future work. The grid preserves
+Shellport supports ShellGuard shells, synchronized scrollback, reviewed
+command submission, inspection, read-only output, optional embedded
+Tailscale, and optional private network services.
+Local PTYs, SSH transport, multi-step jobs, persistent terminal history,
+and full IME support remain future work. The grid preserves
 indexed and true colors, bold, faint, italic, underline, and inverse
 attributes. Wide and combining text stays pinned to its cells.
 V0.1 limits the viewport to 200 x 80. See [AGENTS.md](AGENTS.md) for

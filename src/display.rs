@@ -38,6 +38,48 @@ pub struct Row {
 }
 
 impl Row {
+    /// Decode plain text directly into grid cells. Nonzero width scalars
+    /// start cells, subsequent combining marks belong to the preceding
+    /// cell, and an emoji selector can widen it. Never run history through
+    /// the live parser or treat it as an escape sequence.
+    pub(crate) fn history(text: &str, wrapped: bool, cols: u16) -> Self {
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+        let mut row = Self {
+            wrapped,
+            text: String::with_capacity(usize::from(cols)),
+            ..Self::default()
+        };
+        let mut chars = text.char_indices().peekable();
+        while let Some((start, c)) = chars.next() {
+            let col = row.text.len();
+            if col >= usize::from(cols) || c.is_control() {
+                break;
+            }
+            while chars.next_if(|(_, ch)| ch.width() == Some(0)).is_some() {}
+            let end = chars.peek().map_or(text.len(), |&(i, _)| i);
+            let cell = &text[start..end];
+            let width = cell.width().clamp(1, 2);
+            if col + width > usize::from(cols) {
+                break;
+            }
+            if cell.len() == 1 && c.is_ascii() {
+                row.text.push(c);
+            } else {
+                row.text.push_str(if width == 2 { "  " } else { " " });
+                row.glyphs.push(Glyph {
+                    col: col as u16,
+                    width: width as u16,
+                    text: cell.into(),
+                });
+            }
+        }
+        row.padding = cols - row.text.len() as u16;
+        row.text
+            .extend(std::iter::repeat_n(' ', usize::from(row.padding)));
+        row
+    }
+
     /// A pinned glyph uses the style of its leading cell. The renderer
     /// can look it up without expanding the sparse runs to per-cell styles.
     pub fn style_at(&self, col: u16) -> CellStyle {

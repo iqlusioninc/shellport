@@ -36,6 +36,7 @@ impl Board {
             self.notices.swap_remove(i);
         }
         if let Some(cause) = cause {
+            self.fresh = true;
             self.notices.push(Notice {
                 tab,
                 cause,
@@ -110,6 +111,9 @@ pub(crate) fn refresh(window: &mut Window) -> bool {
             .map(|panel| Cause::Network(panel.description()));
         changed |= board.update(Tab::Network, network);
     }
+    if std::mem::take(&mut board.fresh) {
+        window.alerts.incident(window.active);
+    }
     changed
 }
 
@@ -125,14 +129,18 @@ mod tests {
         let hint = || Some(Cause::Hint(marker.clone()));
         assert!(board.update(tab, hint()));
         assert!(board.update(Tab::Output, Some(Cause::Output("Gap"))));
+        assert!(std::mem::take(&mut board.fresh));
         board.dismiss(tab);
         assert!(!board.update(tab, hint()));
+        assert!(!board.fresh);
         assert_eq!(board.pending().collect::<Vec<_>>(), [Tab::Output]);
         assert!(board.update(tab, Some(Cause::Hint(ActivityRevision::default()))));
+        assert!(std::mem::take(&mut board.fresh));
         assert_eq!(board.pending().count(), 2);
         assert!(board.update(tab, None));
         assert!(board.update(Tab::Output, None));
         assert!(board.notices.is_empty());
+        assert!(!board.fresh);
     }
 
     #[test]

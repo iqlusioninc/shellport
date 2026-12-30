@@ -157,11 +157,43 @@ a revocable forwarder. Check it again on delivery, including queued replies.
 Revocation stops later disclosures. The reader may retain earlier answers.
 Keep a failed status request restricted even if an owner key is available.
 
+## From a draft to one start
+
+The workflow builder requests one command. Its reusable input contains a
+name, a time budget, and literal arguments. The user chooses a destination
+separately. Reading the local pairing yields a single-use review. Show
+the account, public peer key, credential paths, transport, and complete
+argument vector before offering **Run once**. Blur invalidates both the
+visible choice and a pending read of the pairing.
+
+Only the submission worker receives the consumed review. It checks the
+pairing again, obtains the submission window, and records its operation
+ID before sending Reserve. The same link carries staging and a separate
+signed Start. No terminal keystrokes implement this operation. A timeout
+or dropped reply leaves a lookup reference. Never infer permission to
+retry from an empty result. An acknowledged start says nothing about
+process exit or output collection.
+
+The journal selects an inspection draft. Opening it causes no remote
+effect. Record the effective port and transport. Do not reinterpret a
+tailnet name on a system route, or enroll to look up a system address.
+The status and output views never receive a command review or
+a start token. An OS notification gets one bit of information, that the
+user may want to return. Keep the reason, identity, and output inside
+the application.
+
 ## Use the network
 
 Tailscale provides candidate addresses. A name, an online indicator, and
 tailnet membership confer no ShellGuard authority. Support explicit
 addresses and localhost. Never probe a list of devices to populate a menu.
+
+Embedded mode is an explicit process-wide route choice. Each connection
+owns a short-lived userspace node. Resolve the destination through that
+node, reserve the listener, and constrain its traffic with ShellGuard's
+local firewall. Retire the service before releasing the listener. Neither
+a missing key nor a failed lookup changes the route. The default picker
+continues to use the installed client without enrolling a second node.
 
 Use TCP inside the WireGuard tunnel for independent connections. Please
 do not reinvent SSH channels. Let TCP handle stream ordering, flow control,
@@ -195,10 +227,33 @@ so cursor motion alone needs no new text shaping. Respect wide cells and
 combining marks. Measure latency, idle wakeups, and actual Metal work on
 the target Mac before claiming GPU savings.
 
-Find and selection freeze one visible screen while live updates continue.
-Return to the newest image when the tool closes. Missing lines between
-repaints cannot be recovered as scrollback. A future local PTY backend
-will need to own its own history, terminal replies, and child lifetime.
+### Reading earlier output
+
+The operator running `sgd` chooses how much primary-screen history to
+retain. The user can narrow the visible suffix for each attachment.
+Only an authorized terminal driver can read [numbered rows](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#scrollback).
+Job observers and status readers have their own interfaces.
+
+Keep one live grid and one local reading position per pane. The worker
+subscribes to bounds. Scrolling requests the missing rows at that position.
+Let gestures replace pending demand without ever entering the input queue.
+Hold the last complete view across a gap. An absolute row number stays
+put as output arrives, until the row expires. Honor soft wraps, wide
+characters, and combining marks. History carries no colors or terminal
+instructions. Keep the live parser in charge of input modes.
+
+Selection freezes one visible grid. Find asks for the history preceding
+the frozen screen and searches that prefix when complete. A snapshot
+holds a weak reference to the original mailbox. Check that reference,
+the local generation, and the retention floor again at Copy. On a clear
+or rekey, retire old matches and keep Find modal until dismissed. The
+remaining search text must never become shell input. Copies already on
+the system clipboard are outside the attachment's lifetime.
+
+Screen and history messages advance independently. A moving terminal can
+briefly disagree at their boundary. Never fill a gap by comparing repaints.
+A future local PTY backend will need to own its own history, terminal
+replies, and child lifetime.
 
 ## Say what is known
 

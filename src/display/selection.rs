@@ -16,6 +16,26 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// Clip a document match to a viewport and translate to grid rows.
+    /// The original match remains intact for copying across page edges.
+    pub fn visible(self, top: u16, height: u16, cols: u16) -> Option<Self> {
+        let bottom = top.checked_add(height.checked_sub(1)?)?;
+        if self.end.1 < top || self.start.1 > bottom || cols == 0 {
+            return None;
+        }
+        let start = if self.start.1 < top {
+            (0, 0)
+        } else {
+            (self.start.0, self.start.1 - top)
+        };
+        let end = if self.end.1 > bottom {
+            (cols - 1, height - 1)
+        } else {
+            (self.end.0, self.end.1 - top)
+        };
+        Some(Self { start, end })
+    }
+
     /// First cell in reading order.
     pub fn start(self) -> (u16, u16) {
         self.start

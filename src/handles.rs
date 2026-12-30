@@ -144,13 +144,17 @@ impl InputWriter<'_> {
     /// Consume the borrow on each submission so the next event must
     /// pass the policy again. True means the pane needs repainting.
     pub fn key(self, key: Key, ctrl: bool, alt: bool, shift: bool) -> bool {
-        key.encode(self.0.display.modes, ctrl, alt, shift)
-            .is_some_and(|bytes| self.0.submit(Input::Keys(bytes)))
+        let Some(bytes) = key.encode(self.0.display.modes, ctrl, alt, shift) else {
+            return false;
+        };
+        let redraw = self.0.scrollback_target() > 0 && self.0.scrollback_to(0);
+        self.0.submit(Input::Keys(bytes)) || redraw
     }
 }
 impl DetachHandle<'_> {
     /// Preserve earlier queued input and stop accepting new keys.
     pub fn detach(self) -> bool {
+        self.0.scrollback_to(0);
         if !self.0.submit(Input::Detach) {
             self.0.page = Page::Detaching;
             self.0.paint_page();

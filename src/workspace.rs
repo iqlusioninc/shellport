@@ -281,7 +281,7 @@ impl Window {
 
     fn render_tab(&self, id: Tab, width: f32) -> El {
         match id {
-            Tab::Jobs => ui::inspector(&self.jobs),
+            Tab::Jobs => ui::inspector(self),
             Tab::Activity => ui::activity::view(self, width),
             Tab::Output => ui::output::view(self),
             #[cfg(feature = "network")]
@@ -312,6 +312,7 @@ impl Window {
         };
         let layout = port.surface();
         let gesture = layout.clone();
+        let wheel = layout.clone();
         let (frame, highlight) = self.tools.screen(index, port.screen().frame());
         let (cw, ch) = metrics.cell();
         let rows = self.caches[index]
@@ -327,6 +328,34 @@ impl Window {
                 .grid_caret_color(Color::srgb_u8(0, 255, 0));
         }
         surface
+            .on_wheel(move |s: &mut Self, e, tx| {
+                let tab = Tab::Terminal(index);
+                if e.cancelled
+                    || !s.active
+                    || s.tools.modal()
+                    || e.dy == 0.
+                    || !(s.tab == tab
+                        || s.visible_split()
+                            .is_some_and(|pair| pair.panes.contains(&tab)))
+                {
+                    return false;
+                }
+                let height = s.metrics.cell().1;
+                let Some(pane) = s.ports[index].as_mut().filter(|p| wheel.matches(p)) else {
+                    return false;
+                };
+                // Wheel deltas are logical points. Never focus the pane
+                // under the pointer or translate a gesture to arrow keys.
+                if pane.scroll_rows(e.dy / height) {
+                    if s.tab == tab {
+                        tx.set_title(pane.window_title());
+                    }
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+                true
+            })
             .on_layout_tx(move |state: &mut Self, rect: [f32; 4], tx: &mut Tx| {
                 // Ignore layout callbacks from an unmounted tab. Resizing an
                 // inactive split pane must never resize its focused sibling.

@@ -19,7 +19,7 @@ pub(crate) enum Tools {
     #[default]
     Closed,
     Actions(Palette),
-    Review(Review),
+    Review(Box<Review>),
 }
 
 impl Tools {
@@ -35,7 +35,9 @@ impl Tools {
 
     pub fn screen<'a>(&'a self, index: usize, live: &'a Frame) -> (&'a Frame, Option<Selection>) {
         match self {
-            Self::Review(view) if index == view.index => (&view.frame, view.selection()),
+            Self::Review(view) if index == view.index && view.snapshot.is_some() => {
+                (&view.frame, view.highlight())
+            }
             _ => (live, None),
         }
     }

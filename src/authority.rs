@@ -2,6 +2,8 @@
 //! Only these generated Rust predicates ship. The VM replays the fixed
 //! bytecode in tests and under Kani, independently of the Rust printer.
 
+pub(crate) mod command;
+
 #[cfg(kani)]
 mod proofs;
 
@@ -130,8 +132,9 @@ fn verb(request: SessionRequest) -> Option<Verb> {
     })
 }
 
-/// This module alone can mint a permit. Retries borrow it. A Jobs reply
-/// consumes it and can authorize at most one more, separately signed query.
+/// This module alone can mint a permit. Retries borrow it. An inspection
+/// can authorize at most one follow-up query. Only the separate command
+/// transaction can issue permits for a reviewed submission.
 pub(crate) struct Permit {
     launch: Launch,
     request: SessionRequest,
@@ -371,6 +374,7 @@ pub(crate) struct Binding {
     pub(crate) terminal_certificate: Option<PathBuf>,
     pub(crate) terminal: Option<Arc<TerminalSubject>>,
     pub(crate) destination: Option<Arc<Destination>>,
+    pub(crate) command: Option<Arc<command::Pairing>>,
 }
 
 impl Binding {
@@ -414,29 +418,42 @@ impl Signer {
         clippy::disallowed_methods,
         reason = "the identity stays private to this signer"
     )]
-    pub(crate) fn load(
+    pub(crate) fn prepare(
         private: &Path,
         certificate: &Path,
         user: String,
         binding: &Binding,
-        addr: SocketAddr,
         peer: Hash,
-    ) -> Result<Self> {
+    ) -> Result<impl FnOnce(SocketAddr) -> Result<Self> + use<>> {
         let reviewed =
             Certificate::read_file(certificate).context("read OpenSSH user certificate")?;
+        let encoded = reviewed.to_bytes()?;
+        if let Some(pin) = &binding.command {
+            ensure!(
+                binding.observer.is_none(),
+                "Observer cannot submit commands"
+            );
+            pin.check(peer, &user, &encoded)?;
+        }
         let identity = Identity::load(private, certificate)?;
-        binding.check(Peer {
-            addr,
-            peer,
-            user: user.clone(),
-            subject: reviewed.public_key().fingerprint(HashAlg::Sha256),
-        })?;
-        Ok(Self {
-            identity,
-            certificate: reviewed.to_bytes()?,
-            destination: binding.destination.clone(),
-            user,
-            observer_job: binding.observer,
+        let subject = reviewed.public_key().fingerprint(HashAlg::Sha256);
+        let binding = binding.clone();
+        // Resolve only after checking the pairing and local credentials.
+        // Embedded routes can require asynchronous enrollment to resolve.
+        Ok(move |addr| {
+            binding.check(Peer {
+                addr,
+                peer,
+                user: user.clone(),
+                subject,
+            })?;
+            Ok(Self {
+                identity,
+                certificate: encoded,
+                destination: binding.destination,
+                user,
+                observer_job: binding.observer,
+            })
         })
     }
 

@@ -41,7 +41,64 @@ pub(super) struct Routes(Arc<Registry>);
 
 pub(super) struct Lookup(Routes);
 
-pub(super) struct Reservation(Routes, SocketAddr);
+pub(super) struct Reservation {
+    routes: Routes,
+    address: SocketAddr,
+    #[cfg(feature = "tailscale")]
+    lease: Option<Lease>,
+}
+
+impl Reservation {
+    fn new(routes: Routes, address: SocketAddr) -> Self {
+        Self {
+            routes,
+            address,
+            #[cfg(feature = "tailscale")]
+            lease: None,
+        }
+    }
+
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn with_lease(mut self, lease: Lease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+}
+
+/// One independently revocable network per ephemeral attachment. The SDK
+/// receives only the scoped network, never the authority to replace rules.
+#[cfg(feature = "tailscale")]
+pub(super) struct Lease(shellguard::tokio::Firewall);
+
+#[cfg(feature = "tailscale")]
+impl Lease {
+    pub(crate) fn service(port: u16) -> Result<(Self, shellguard::tokio::Network)> {
+        use shellguard::tokio::firewall::{Firewall, Flow, Location, NetworkId, Rule, Zone};
+        ensure!(port != 0, "expected a nonzero UDP port");
+        let local = Location {
+            network: NetworkId(0),
+            zone: Zone(0),
+        };
+        let peer = Location {
+            network: NetworkId(1),
+            zone: Zone(0),
+        };
+        let firewall = Firewall::new([
+            Rule::allow(Flow::send(local, peer, port)),
+            Rule::allow(Flow::receive(local, peer, port)),
+        ]);
+        let network = firewall.network(local, peer)?;
+        Ok((Self(firewall), network))
+    }
+}
+
+#[cfg(feature = "tailscale")]
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Poisoning and revision exhaustion also deny all further access.
+        let _ = self.0.replace([]);
+    }
+}
 
 // Keep the original socket address for transport. Flow labels never
 // identify a listener and only link-local unicast needs an interface
@@ -77,8 +134,18 @@ impl Routes {
     // Always recheck the reservation under lock after waking, and never
     // wait for an occupied route to become available.
     pub async fn jobs(&self, address: SocketAddr, stop: &Cancellation) -> Result<Reservation> {
+        self.jobs_within(address, stop, Duration::from_secs(10))
+            .await
+    }
+
+    pub async fn jobs_within(
+        &self,
+        address: SocketAddr,
+        stop: &Cancellation,
+        wait: Duration,
+    ) -> Result<Reservation> {
         let address = listener(address);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + wait;
         loop {
             // Register before checking either predicate. Completion or
             // cancellation between the check and await must wake us too.
@@ -88,16 +155,19 @@ impl Routes {
                 let mut state = self.0.state.lock().unwrap();
                 ensure!(!stop.is_cancelled(), "Cancelled");
                 if state.claim(address, true) {
-                    return Ok(Reservation(self.clone(), address));
+                    return Ok(Reservation::new(self.clone(), address));
                 }
                 ensure!(
                     state.resolving != 0 && !state.active.contains(&address),
                     "Choose a separate jobs listener. This address is already in use."
                 );
             }
-            timeout_at(deadline, changed)
-                .await
-                .context("Wait for terminal addresses to resolve")?;
+            tokio::select! {
+                () = stop.cancelled() => anyhow::bail!("Cancelled"),
+                result = timeout_at(deadline, changed) => {
+                    result.context("Wait for terminal addresses to resolve")?;
+                }
+            }
         }
     }
 }
@@ -112,7 +182,7 @@ impl Lookup {
             routes.0.state.lock().unwrap().claim(address, false),
             "Another tab is already using this address."
         );
-        Ok(Reservation(routes.clone(), address))
+        Ok(Reservation::new(routes.clone(), address))
     }
 }
 
@@ -127,8 +197,17 @@ impl Drop for Lookup {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Self(routes, address) = self;
-        routes.0.state.lock().unwrap().active.remove(address);
+        // Retire the old SDK queues before another worker claims the address.
+        // A datagram already accepted by the SDK cannot be recalled.
+        #[cfg(feature = "tailscale")]
+        drop(self.lease.take());
+        self.routes
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .remove(&self.address);
     }
 }
 
@@ -183,6 +262,28 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "tailscale")]
+    #[test]
+    fn retiring_a_listener_revokes_only_its_own_service() -> Result<()> {
+        let routes = Routes::default();
+        let address: SocketAddr = "100.64.0.1:51821".parse()?;
+        let (lease, network) = Lease::service(address.port())?;
+        let first = routes.terminal().resolve(address)?.with_lease(lease);
+        network.check_send(address.port())?;
+        network.check_receive(address.port())?;
+        assert!(network.check_send(51822).is_err());
+        assert!(network.check_receive(51822).is_err());
+        assert!(routes.terminal().resolve(address).is_err());
+        let (lease, replacement) = Lease::service(address.port())?;
+        drop(first);
+        let _next = routes.terminal().resolve(address)?.with_lease(lease);
+        assert!(network.check_send(address.port()).is_err());
+        assert!(network.check_receive(address.port()).is_err());
+        replacement.check_send(address.port())?;
+        replacement.check_receive(address.port())?;
+        Ok(())
+    }
+
     #[test]
     fn cancellation_wakes_a_waiter_without_waiting_for_dns() -> Result<()> {
         drive(async {
@@ -191,7 +292,8 @@ mod tests {
             let address = "127.0.0.1:51821".parse()?;
             let _lookup = routes.terminal();
             let mut waiting = pin!(routes.jobs(address, &stop));
-            wake_on(waiting.as_mut(), || routes.cancel(&stop));
+            // Also cover callers that only own the cancellation token.
+            wake_on(waiting.as_mut(), || stop.cancel());
             assert_eq!(waiting.await.err().unwrap().to_string(), "Cancelled");
             assert!(routes.jobs(address, &stop).await.is_err());
             Ok(())

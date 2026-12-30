@@ -7,6 +7,7 @@ pub(super) mod activity;
 pub(super) mod network;
 pub(super) mod output;
 pub(super) mod tools;
+mod workflows;
 use rune::{
     Color, Cursor, El, Path, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row, text,
     text_input,
@@ -155,7 +156,23 @@ fn tab(state: &Window, id: Tab, width: f32) -> El {
         );
     }
     let mut right = el().key("trailing").size(side, 24.).pr(8.).center();
-    if width >= 204. && id.shortcut() < 10 {
+    let browsing = match id {
+        Tab::Terminal(n) => state.ports[n]
+            .as_ref()
+            .filter(|p| p.scrollback_target() > 0),
+        _ => None,
+    };
+    if let Some(port) = browsing
+        && width >= 204.
+    {
+        let depth = port.scrollback_target();
+        let hint = if depth == port.scrollback_offset() {
+            format!("+{depth}")
+        } else {
+            "Loading".into()
+        };
+        right = right.child(label(hint, 11., 500., 202));
+    } else if width >= 204. && id.shortcut() < 10 {
         let modifier = if cfg!(target_os = "macos") {
             "Cmd"
         } else {
@@ -311,6 +328,7 @@ enum Selected {
 }
 
 pub(super) struct Jobs {
+    desk: workflows::Desk,
     review: Review,
     selected: Option<Selected>,
     endpoint: TextEdit,
@@ -328,6 +346,7 @@ impl Jobs {
             review: Review::default(),
             selected: None,
             endpoint: TextEdit::new(host),
+            desk: workflows::Desk::default(),
             reference: TextEdit::new(id),
             reader,
             initial,
@@ -336,7 +355,7 @@ impl Jobs {
     }
 
     pub fn leave_review(&mut self) {
-        self.review.renew();
+        self.dismiss_preview();
     }
 
     fn refresh(&mut self, args: &Args, wake: rune::Waker) -> anyhow::Result<Inspection> {
@@ -429,7 +448,7 @@ impl Window {
     }
 
     pub(super) fn inspect(&mut self) {
-        if self.tab != Tab::Jobs || !self.jobs.ready() {
+        if self.tab != Tab::Jobs || !self.jobs.ready() || !self.jobs.inspecting() {
             return;
         }
         let Some(wake) = &self.wake else {
@@ -638,7 +657,7 @@ fn report(data: &Snapshot, clock: &str) -> El {
     body
 }
 
-pub(super) fn inspector(jobs: &Jobs) -> El {
+fn snapshot_body(jobs: &Jobs) -> El {
     let mut title = row()
         .w_full()
         .items_center()
@@ -714,6 +733,31 @@ pub(super) fn inspector(jobs: &Jobs) -> El {
             .child(rule().key("before-actions"))
             .child(actions);
     }
+    body
+}
+
+pub(super) fn inspector(window: &Window) -> El {
+    let mut body = col().w_full().max_w(670.).gap(20.);
+    if workflows::enabled(window) {
+        body = body.child(workflows::navigation(window));
+    }
+    if window.args.embedded_tailscale() {
+        body = body.child(
+            label(
+                "Embedded Tailscale   /   New ephemeral node per connection",
+                13.,
+                500.,
+                193,
+            )
+            .w_full()
+            .wrap(),
+        );
+    }
+    body = body.child(if window.jobs.inspecting() {
+        snapshot_body(&window.jobs)
+    } else {
+        workflows::body(&window.jobs)
+    });
     col()
         .key("inspector")
         .w_full()

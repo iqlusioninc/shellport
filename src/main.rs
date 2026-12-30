@@ -2,6 +2,7 @@
 //! an independent block. The same `Rc<GridRow>` keeps Rune's layout and
 //! (when the atlas and clip allow it) cached drawing instances alive.
 
+mod alerts;
 mod paint;
 mod ui;
 mod workspace;
@@ -36,6 +37,7 @@ struct Window {
     block_repeat: bool,
     active: bool,
     jobs: ui::Jobs,
+    alerts: alerts::Alerts,
     activity: ui::activity::Board,
     tab: Tab,
 }
@@ -106,6 +108,7 @@ impl Window {
             block_repeat: false,
             active: false,
             jobs: ui::Jobs::new(inspection),
+            alerts: alerts::Alerts::default(),
             tab,
         }
     }
@@ -258,6 +261,10 @@ impl Window {
             changed |= panel.poll();
         }
         changed |= ui::activity::refresh(self);
+        let (job_changed, submitted) = self.jobs.poll_local(self.wake.as_ref());
+        changed |= job_changed;
+        changed |= self.alerts.poll(self.active, submitted);
+        changed |= self.tools.refresh_review();
         if changed {
             tx.instant();
         }
@@ -295,6 +302,9 @@ impl Window {
 
 fn setup(state: &mut Window, wake: Waker) {
     state.wake = Some(wake.clone());
+    if state.args.permits_terminal() && !state.args.activity_demo {
+        state.alerts.setup(wake.clone());
+    }
     match state.tab {
         Tab::Terminal(index) => {
             state.ports[index] = Some(Shellport::new(state.args.clone(), wake.clone()))
@@ -312,6 +322,7 @@ fn setup(state: &mut Window, wake: Waker) {
 }
 
 fn on_focus(state: &mut Window, active: bool, tx: &mut Tx) {
+    state.alerts.focus(active);
     if !active {
         state.block_repeat = true;
         state.activity.retire_selection();
@@ -350,8 +361,15 @@ fn view(state: &Window, cx: &mut Cx<Window>) -> El {
                     ui::activity::flagged(state, Tab::Network),
                 ],
                 state.ports.each_ref().map(|p| {
-                    p.as_ref()
-                        .map(|port| (port.can_close(), port.tab_host(), port.tab_destination()))
+                    p.as_ref().map(|port| {
+                        (
+                            port.can_close(),
+                            port.tab_host(),
+                            port.tab_destination(),
+                            port.scrollback_target(),
+                            port.scrollback_offset(),
+                        )
+                    })
                 }),
             ),
             || ui::tabs(state, cx),
@@ -469,6 +487,13 @@ fn on_key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
     // No event in this branch can reach the terminal input queue.
     if state.tab == Tab::Jobs {
         tx.instant();
+        if !state.jobs.inspecting() {
+            if event.key == Key::Escape {
+                state.jobs.dismiss_preview();
+                return true;
+            }
+            return false;
+        }
         if event.key == Key::Escape {
             state.jobs.cancel();
         } else if event.key == Key::Function(5)
@@ -487,8 +512,9 @@ fn on_key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) -> bool {
     // must not send a second Ctrl-Y (often yank) to the shell.
     let prompt = state.port().is_some_and(Shellport::paste_prompt_visible);
     // One Enter may dismiss a notice or open a host, never both.
-    let local_action = matches!(event.key, Key::Enter | Key::Escape | Key::Function(5))
-        && !state.port().is_some_and(Shellport::is_live);
+    let local_action = (matches!(event.key, Key::Enter | Key::Escape | Key::Function(5))
+        && !state.port().is_some_and(Shellport::is_live))
+        || (event.key == Key::Escape && state.port().is_some_and(|p| p.scrollback_target() > 0));
     if tx.key_repeat() && (state.block_repeat || prompt || local_action) {
         return true;
     }
@@ -787,6 +813,34 @@ mod tests {
     }
 
     #[test]
+    fn command_draft_requires_a_fresh_choice_and_never_submits_on_enter() {
+        let mut rt = window(&["shellport"]);
+        rt.state.wake = Some(Arc::new(|| {}));
+        click(&mut rt, "Jobs");
+        let (x, y) = rt.find("New job").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(1. / 60.);
+        rt.window_focus(false);
+        rt.frame(1. / 60.);
+        rt.window_focus(true);
+        rt.frame(1. / 60.);
+        rt.pointer_up(x, y);
+        rt.frame(1. / 60.);
+        assert!(rt.state.jobs.inspecting());
+        click(&mut rt, "New job");
+        click(&mut rt, "Add argument");
+        assert!(rt.find("draft-Argument 1").is_some());
+        press(&mut rt, Key::Enter);
+        assert!(rt.find("Review job").is_some());
+        assert!(rt.find("Run once").is_none());
+        assert!(rt.state.jobs.editing());
+        click(&mut rt, "Remove last");
+        assert!(rt.find("draft-Argument 1").is_none());
+        click(&mut rt, "Inspect");
+        assert!(rt.find("Inspect job").is_some());
+    }
+
+    #[test]
     fn a_held_inspection_cannot_cross_focus_intervals() {
         let mut rt = window(&["shellport"]);
         click(&mut rt, "Jobs");
@@ -852,6 +906,9 @@ mod tests {
         assert!(rt.find("Terminal").is_none());
         assert!(rt.find("Inspect job").is_none());
         assert!(rt.find("Check status").is_some());
+        for key in ["New job", "Workflows", "Journal", "Run once"] {
+            assert!(rt.find(key).is_none());
+        }
     }
 
     fn press(rt: &mut Runtime<Window>, key: Key) {

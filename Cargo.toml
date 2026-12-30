@@ -19,14 +19,17 @@ required-features = ["network"]
 
 [features]
 default = ["rune"]
-rune = ["dep:rune"]
+rune = ["dep:rune", "dep:rune-notify"]
 snapshots = ["rune", "rune/tooling"]
 ml-kem = ["shellguard-client/ml-kem", "shellguard-protocol/ml-kem"]
 network = ["dep:shellguard-network"]
+tailscale = ["shellguard/tailscale"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+confy = "2"
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "ef43ad63b335ac9c91384c97170150255bab46c8", optional = true }
 rune = { git = "https://github.com/anomalyco/rune", rev = "ef43ad63b335ac9c91384c97170150255bab46c8", optional = true, default-features = false, features = [
     "cpu-boot", "embedded-fonts", "text-edit", "macos-standard-menus", "metal-backend",
     "partial-damage", "png", "retained-paint", "terminal-grid", "x11",
@@ -42,7 +45,7 @@ ssh-key = { version = "0.7.1", default-features = false, features = ["std"] }
 tempfile = "3"
 tokio = { version = "1.55", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
 unicode-width = "0.2"
-vt100 = { package = "iq-vt100", version = "0.18.0", default-features = false }
+vt100 = { package = "iq-vt100", path = "deps/shellguard/iq-vt100", version = "0.1.0", default-features = false }
 zeroize = "1"
 
 [target.'cfg(kani)'.dependencies]

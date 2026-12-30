@@ -76,6 +76,13 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   Never probe every peer for a listener. Support explicit addresses even
   when the CLI is absent, including localhost and hosts behind subnet routers.
   A future LocalAPI watcher should preserve this split and handle peer churn.
+- Embedded Tailscale is a separate opt-in transport. Carry that choice
+  through new tabs, Jobs, and Output. Keep enrollment off the discovery
+  and review paths. Never fall back to the CLI, system DNS, or direct UDP.
+- Loading a workflow can edit a draft only. Consume the exact reviewed
+  command once, persist the operation before reservation, and recover
+  uncertain outcomes through explicit lookup. Keep the journal separate
+  from saved arguments. Send only a generic attention signal to the OS.
 - Keep the experimental hybrid handshake off by default. Selecting it
   requires a build feature and a runtime request. Preserve the user's choice
   on errors. Test constrained paths before recommending nested tunnels.
@@ -88,7 +95,7 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   before signing a separate owner inspection. Restrict a status reader
   to a single-job summary. Never infer authority from a reference or role
   label. No automatic polling, collection, or fallback to owner requests.
-  Keep the sample submission in the demo fixture.
+  Keep command submission behind its own reviewed owner action.
 - Treat Output as a distinct job observer. Launch it for one job with
   its own key, certificate, listener reservation, and stream cursors.
   Accept a gap only from the current view and require an explicit choice
@@ -147,7 +154,13 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
    Prefer Rune's native retained rows to a custom renderer until a trace
    identifies a real bottleneck. Check actual Metal passes and drawable
    lifetime before promising any partial GPU writes.
-5. Only consider a cell-oriented wire extension after measuring the full
+5. Read history only through ShellGuard's scrollback API. Never infer
+   missing rows from repaints or replay history as terminal input.
+   Scope row numbers to one attachment and generation. Retire stale
+   anchors, selections, and find results on eviction, reset, and rekey.
+   Keep viewport demand separate from ordered input and test it against
+   an idle listener as well as a moving window.
+6. Only consider a cell-oriented wire extension after measuring the full
    repaint cost. It needs explicit geometry, an identified base, recoverable
    snapshots, wide-cell and style semantics, and a tested full-refresh path
    after loss, resize, or handover. Keep V0.1 interoperable.
