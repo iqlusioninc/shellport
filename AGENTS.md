@@ -72,10 +72,9 @@ refer to a different object.
 - Follow ShellGuard mux's approach. Isolate network work per attachment,
   notify the UI on change, lay out a fixed grid, and use real listeners
   for integration tests. A remote pane needs only the remote PTY.
-- Pin the ShellGuard source revision in `deps/shellguard.rev`. Follow the
-  [build instructions](README.md#build) after cloning. Leave the entire
-  checkout under `deps/shellguard/` untracked. Update the revision, client
-  dependencies, validator, and loopback tests together.
+- Pin ShellGuard with the `deps/shellguard` submodule. Follow the
+  [build instructions](README.md#build) after cloning. Update the submodule
+  pin, client dependencies, validator, and loopback tests together.
 - Use the paired device and signing identity selected by the user. Keep
   authentication, replay handling, delivery decisions, and handover in
   `shellguard-client` and `shellguard-protocol`. Track

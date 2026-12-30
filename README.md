@@ -197,25 +197,22 @@ reject its inherited dependency settings. The interactive window needs a
 desktop session. The loopback demo also needs OpenSSH's `ssh-keygen` and
 a non-root account.
 
-**After applying a patch**, update your existing clean ShellGuard checkout
-to the recorded revision before running Cargo.
+Clone Shellport with its pinned ShellGuard submodule. Git checks out the
+SHA-256 repository at `deps/shellguard`, where Cargo uses path dependencies.
 
 ```sh
-git -C deps/shellguard fetch origin main
-git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
+git clone --recurse-submodules https://github.com/iqlusioninc/shellport.git
+cd shellport
 ```
 
-**From a fresh Git clone**, fetch the ShellGuard revision recorded in
-[deps/shellguard.rev](deps/shellguard.rev) once before building.
+If you already have a clone, run this from the Shellport root after pulling
+or applying a patch that changes the pin. Save any local ShellGuard work first.
 
 ```sh
-git clone --no-checkout https://github.com/iqlusioninc/shellguard.git deps/shellguard
-git -C deps/shellguard checkout --detach "$(cat deps/shellguard.rev)"
+git submodule update --init --recursive
 ```
 
-ShellGuard uses a SHA-256 Git repository. Shellport uses path dependencies
-to avoid relying on Cargo's Git backend for this checkout. Git tracks
-the revision file and ignores the checkout in `deps/shellguard/`.
+Build from the Shellport root.
 
 ```sh
 cargo build --locked
