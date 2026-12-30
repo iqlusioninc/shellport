@@ -135,6 +135,10 @@ fn refreshing_an_inspection_or_observer_preserves_the_first_binding() {
         user: "builder".to_owned(),
         subject: Fingerprint::Sha256([5; 32]),
     };
+    let local = |p: &Peer, distinct| binding.check_local(p.peer, &p.user, p.subject, distinct);
+    assert!(local(&first(), false).is_err());
+    local(&first(), true).unwrap();
+    assert!(binding.peer.get().is_none());
     assert!(binding.check(first(), false).is_err());
     assert!(binding.peer.get().is_none());
     binding.check(first(), true).unwrap();
@@ -156,6 +160,9 @@ fn refreshing_an_inspection_or_observer_preserves_the_first_binding() {
             ..first()
         },
     ] {
+        // An address change is only knowable after resolution. Every
+        // other mismatch must stop the attempt before enrollment.
+        assert_eq!(local(&changed, true).is_ok(), changed.addr != first().addr);
         assert!(binding.check(changed, true).is_err());
         assert!(binding.check(first(), false).is_err());
         binding.check(first(), true).unwrap();

@@ -75,6 +75,22 @@ enum Local {
     Recorded,
 }
 
+// Layout can put Run once under the pointer that opened the review.
+// Start the delay only after drawing, never while reading the pairing.
+#[derive(Default)]
+enum RunGate {
+    #[default]
+    Hidden,
+    Waiting(Revision, f64),
+    Armed(Revision),
+}
+
+impl RunGate {
+    fn armed(&self, ticket: Revision) -> bool {
+        matches!(self, Self::Armed(id) if *id == ticket)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Desk {
     page: Page,
@@ -82,6 +98,7 @@ pub(super) struct Desk {
     saved: Vec<Workflow>,
     journal: Vec<Entry>,
     offer: Option<Box<CommandReview>>,
+    gate: RunGate,
     pending: Option<Receiver<Result<Local>>>,
     submission: Option<Submission>,
     receipt: Option<String>,
@@ -111,10 +128,9 @@ impl Desk {
 
     fn run(&mut self, wake: rune::Waker) -> Result<()> {
         let offer = self.offer.take().context("Review the command again")?;
-        let endpoint = offer.host().to_owned();
-        let route = Route::selected(offer.embedded_tailscale());
+        let destination = offer.destination();
         let store = Store::local()?;
-        self.submission = Some(offer.submit(wake, move |op| store.begin(&endpoint, route, op))?);
+        self.submission = Some(offer.submit(wake, move |op| store.begin(&destination, op))?);
         Ok(())
     }
 
@@ -127,10 +143,23 @@ impl Desk {
         };
         let operation = running.operation();
         self.submission = None;
-        // A lost acknowledgment is not permission to submit a second job.
-        // Keep the unknown record until the user chooses to forget it.
-        self.draft = Draft::default();
+        self.complete(wake, operation, result);
+        true
+    }
+
+    fn complete(
+        &mut self,
+        wake: &rune::Waker,
+        operation: Option<shellguard_protocol::jobs::OperationId>,
+        result: Result<shellguard_protocol::jobs::JobRef>,
+    ) {
         self.receipt = Some(match (operation, result) {
+            (None, Err(error)) => {
+                // Nothing could have been reserved. Keep edits, never approval.
+                self.message = Some(format!("{error:#}"));
+                self.receipt = None;
+                return;
+            }
             (Some(op), Ok(job)) => {
                 self.local(wake.clone(), move || {
                     Store::local()?
@@ -143,23 +172,45 @@ impl Desk {
                     "Start acknowledged for job {job}. Inspect it for the outcome. Operation {op}."
                 )
             }
+            (Some(op), Err(error)) if Submission::reservation_refused(&error) => {
+                self.local(wake.clone(), move || {
+                    Store::local()?
+                        .refused(op)
+                        .context("Reservation refused, but journal update failed")?;
+                    Ok(Local::Recorded)
+                })
+                .unwrap_or_else(|error| self.message = Some(error.to_string()));
+                format!("Reservation refused for operation {op}. {error:#}")
+            }
             (Some(op), Err(error)) => format!(
-                "No start confirmation. {error}. Check operation {op} before submitting again."
+                "No start confirmation. Check operation {op} before submitting again. {error:#}"
             ),
-            (None, Err(error)) => format!("No confirmation. {error}"),
             (None, Ok(job)) => format!("Start acknowledged for job {job}. Operation unavailable."),
         });
-        true
+        // A lost acknowledgment is not permission to submit a second job.
+        self.draft = Draft::default();
     }
 }
 
 impl Jobs {
+    pub(crate) fn arm_review(&mut self, tx: &Tx) -> bool {
+        let RunGate::Waiting(ticket, due) = self.desk.gate else {
+            return false;
+        };
+        if ticket != self.review.revision() || tx.clock() < due {
+            return false;
+        }
+        self.desk.gate = RunGate::Armed(ticket);
+        true
+    }
+
     pub(crate) fn inspecting(&self) -> bool {
         self.desk.page == Page::Inspect
     }
 
     pub(crate) fn dismiss_preview(&mut self) {
         self.review.renew();
+        self.desk.gate = RunGate::Hidden;
         self.desk.offer = None;
     }
 
@@ -189,7 +240,7 @@ impl Jobs {
                     desk.message = Some("Focus changed. Review the job again.".into())
                 }
                 Ok(Local::Recorded) => (),
-                Err(error) => desk.message = Some(error.to_string()),
+                Err(error) => desk.message = Some(format!("{error:#}")),
             }
             self.review.renew();
             return (true, false);
@@ -227,9 +278,10 @@ impl Window {
         };
         tx.blur();
         self.jobs.review.renew();
+        self.jobs.desk.gate = RunGate::Hidden;
         self.jobs.desk.message = None;
         if let Err(error) = action(&mut self.jobs, &self.args, wake) {
-            self.jobs.desk.message = Some(error.to_string());
+            self.jobs.desk.message = Some(format!("{error:#}"));
         }
     }
 }
@@ -436,7 +488,8 @@ fn draft(jobs: &Jobs) -> El {
 // Make boundaries, whitespace, non-ASCII scalars, and empty arguments
 // unambiguous even in fonts that render two different strings alike.
 fn literal(value: &str) -> String {
-    format!("\"{}\"", value.escape_default())
+    // Escape backslashes first so a literal `\x20` stays distinct.
+    format!("\"{}\"", value.escape_default()).replace(' ', "\\x20")
 }
 
 fn fact(name: &str, value: impl Into<String>) -> El {
@@ -444,7 +497,41 @@ fn fact(name: &str, value: impl Into<String>) -> El {
         .w_full()
         .gap(8.)
         .child(label(name, 13., 450., 169).w(104.))
-        .child(code(value).w(0.).grow(1.).wrap())
+        .child(
+            code(value)
+                .w(0.)
+                .min_w(0.)
+                .grow(1.)
+                .shrink()
+                .wrap_anywhere(),
+        )
+}
+
+fn quoted(name: &str, value: &str) -> El {
+    fact(name, literal(value))
+}
+
+fn run_button(jobs: &Jobs, run: impl Fn(&mut Jobs, rune::Waker) -> Result<()> + 'static) -> El {
+    let ticket = jobs.review.revision();
+    if !jobs.desk.gate.armed(ticket) {
+        // Keep the same geometry, but no press handler. Give the active
+        // button a distinct key so a held press cannot cross the deadline.
+        return button_face("Run once".into(), false)
+            .key(format!("waiting-{ticket}"))
+            .disabled(true)
+            .on_drawn_layout_tx(move |s: &mut Window, _, tx: &mut Tx| {
+                if current(s, ticket) && matches!(s.jobs.desk.gate, RunGate::Hidden) {
+                    let due = tx.clock() + tx.double_click_interval();
+                    s.jobs.desk.gate = RunGate::Waiting(ticket, due);
+                    tx.wake_at_key(rune::WakeKey::new(1), due);
+                }
+            });
+    }
+    button("Run once", true, move |s, tx| {
+        if s.jobs.desk.gate.armed(ticket) {
+            s.choose(tx, ticket, |jobs, _, wake| run(jobs, wake));
+        }
+    })
 }
 
 fn review(jobs: &Jobs, offer: &CommandReview) -> El {
@@ -454,25 +541,26 @@ fn review(jobs: &Jobs, offer: &CommandReview) -> El {
         .child(note(
             "Run once authorizes reservation, upload, and one start. The journal stores the destination and public references.",
         ))
+        .child(note(r"Quoted values use Rust escapes. Each space appears as \x20 and each backslash as \\."))
         .child(rule())
         .child(fact("Endpoint", offer.host()))
-        .child(fact("Account", literal(offer.user())))
+        .child(quoted("Account", offer.user()))
         .child(fact("Transport", if offer.embedded_tailscale() {
-            "Embedded Tailscale"
+            "Embedded Tailscale (experimental)"
         } else {
             "System network"
         }))
         .child(fact("Handshake", offer.handshake()))
         .child(fact("Peer", offer.peer()))
-        .child(fact("Pairing", literal(offer.config_dir())))
-        .child(fact("Identity", literal(offer.identity())))
-        .child(fact("Certificate", literal(offer.certificate())))
+        .child(quoted("Pairing", offer.config_dir()))
+        .child(quoted("Identity", offer.identity()))
+        .child(quoted("Certificate", offer.certificate()))
         .child(rule())
         .child(fact("Job", offer.name()))
         .child(fact("Timeout", format!("{} s", offer.seconds())))
-        .child(note("Exact arguments in Rust string notation"));
+        .child(note("Exact arguments"));
     for (i, arg) in offer.argv().iter().enumerate() {
-        panel = panel.child(fact(&format!("argv[{i}]"), literal(arg)).key(format!("literal-{i}")));
+        panel = panel.child(quoted(&format!("argv[{i}]"), arg).key(format!("literal-{i}")));
     }
     panel.child(rule()).child(
         row()
@@ -483,9 +571,7 @@ fn review(jobs: &Jobs, offer: &CommandReview) -> El {
                     Ok(())
                 });
             }))
-            .child(button("Run once", true, move |s, tx| {
-                s.choose(tx, ticket, |jobs, _, wake| jobs.desk.run(wake));
-            })),
+            .child(run_button(jobs, |jobs, wake| jobs.desk.run(wake))),
     )
 }
 
@@ -551,6 +637,7 @@ fn journal(jobs: &Jobs) -> El {
         let status = match entry.outcome {
             Outcome::Unknown => "Unconfirmed. Look up the operation before submitting again.",
             Outcome::Started => "Start acknowledged",
+            Outcome::Refused => "Reservation refused",
         };
         let op = entry.operation;
         let mut record = col()
@@ -563,12 +650,17 @@ fn journal(jobs: &Jobs) -> El {
                     .w_full()
                     .gap(8.)
                     .items_center()
-                    .child(label(&entry.endpoint, 16., 600., 235).w(0.).grow(1.).wrap())
+                    .child(
+                        label(&entry.endpoint, 16., 600., 235)
+                            .w(0.)
+                            .grow(1.)
+                            .shrink()
+                            .wrap_anywhere(),
+                    )
                     .child(button("Open", true, move |s, tx| {
                         s.choose(tx, ticket, |jobs, args, _| {
                             let entry = jobs.desk.journal.get(i).context("Record changed")?;
-                            let route = Route::selected(args.embedded_tailscale());
-                            jobs.endpoint = TextEdit::new(entry.destination(route)?);
+                            jobs.endpoint = TextEdit::new(entry.destination(args)?);
                             jobs.reference = TextEdit::new(
                                 entry
                                     .job
@@ -591,8 +683,10 @@ fn journal(jobs: &Jobs) -> El {
             )
             .child(note(match entry.route {
                 Route::System => format!("System network   /   {status}"),
-                Route::Embedded => format!("Embedded Tailscale   /   {status}"),
+                Route::Embedded => format!("Embedded Tailscale (experimental)   /   {status}"),
             }))
+            .child(quoted("Account", &entry.account))
+            .child(fact("Handshake", entry.handshake.label()))
             .child(fact("Operation", op.to_string()));
         if let Some(job) = entry.job {
             record = record.child(fact("Job", job.to_string()));
@@ -607,6 +701,177 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_second_click_cannot_authorize_the_new_review() {
+        use clap::Parser;
+        use rune::{Env, Runtime};
+        let mut window = Window::new(Args::parse_from(["shellport"]));
+        window.tab = Tab::Jobs;
+        window.active = true;
+        window.wake = Some(std::sync::Arc::new(|| {}));
+        // Force complete overlap so the regression is independent of fonts,
+        // window size, and the number of lines in the reviewed command.
+        let mut rt = Runtime::new(
+            window,
+            |s: &Window, _: &mut rune::Cx<Window>| {
+                let ticket = s.jobs.review.revision();
+                let control = if s.jobs.inspecting() {
+                    button("Review job", true, move |s, tx| {
+                        s.choose(tx, ticket, |jobs, _, _| {
+                            jobs.desk.page = Page::Draft;
+                            Ok(())
+                        });
+                    })
+                } else {
+                    run_button(&s.jobs, |jobs, _| {
+                        jobs.desk.receipt = Some("submitted".into());
+                        Ok(())
+                    })
+                };
+                col().w_full().h_full().center().child(control.w(180.))
+            },
+            (330., 120.),
+            Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.double_click_interval = 0.8;
+        rt.poll = Some(|s, _, tx| s.jobs.arm_review(tx));
+        rt.frame(0.);
+        let (x, y) = rt.find("Review job").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.04);
+        rt.frame(0.);
+        assert!(matches!(rt.state.jobs.desk.gate, RunGate::Waiting(..)));
+        for _ in 0..6 {
+            rt.frame(0.1);
+        }
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state.jobs.desk.receipt.is_none());
+        rt.pointer_down(x, y);
+        for _ in 0..4 {
+            rt.frame(0.1);
+        }
+        assert!(matches!(rt.state.jobs.desk.gate, RunGate::Armed(_)));
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state.jobs.desk.receipt.is_none());
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert_eq!(rt.state.jobs.desk.receipt.as_deref(), Some("submitted"));
+    }
+
+    #[test]
+    fn local_failure_retains_edits_and_reports_the_cause() {
+        let mut desk = Desk::default();
+        desk.draft.endpoint = TextEdit::new("example:1234");
+        desk.draft.argv[0] = TextEdit::new("echo");
+        let wake: rune::Waker = std::sync::Arc::new(|| {});
+        let error = anyhow::anyhow!("journal unavailable").context("No reservation sent");
+        desk.complete(&wake, None, Err(error));
+        assert_eq!(desk.draft.endpoint.text, "example:1234");
+        assert_eq!(desk.draft.argv[0].text, "echo");
+        assert!(desk.receipt.is_none() && desk.offer.is_none());
+        assert_eq!(
+            desk.message.as_deref(),
+            Some("No reservation sent: journal unavailable")
+        );
+    }
+
+    // Paint through the real inspector column and scroll clip. A change
+    // outside the value itself must not make two approvals look distinct.
+    fn render_value(width: u16, name: &str, value: String) -> Vec<u8> {
+        use rune::{
+            Env, Runtime,
+            render::cpu_boot::{CpuPainter, Scene, Target},
+        };
+
+        let (w, h) = (u32::from(width), 320_u32);
+        let expected = literal(&value);
+        let mut rt = Runtime::new(
+            (name.to_owned(), value),
+            |(name, value): &(String, String), _: &mut rune::Cx<(String, String)>| {
+                let fields = col()
+                    .w_full()
+                    .gap(11.)
+                    .child(quoted(name, value))
+                    .child(quoted("argv[2]", "END"))
+                    .child(button("Run once", true, |_, _| ()));
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(inspector_scroll(inspector_column().child(fields)))
+            },
+            (w as f32, h as f32),
+            Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let elements = rt.elements();
+        let rect = |needle: &str| {
+            elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(needle))
+                .unwrap()
+                .rect
+        };
+        let [left, top, span, height] = rect(&expected);
+        let next = rect("\"END\"");
+        assert!(span > 0. && left >= 0. && left + span <= f32::from(width));
+        assert!(height > 0. && top >= 0. && top + height <= next[1]);
+        assert!(next[1] + next[3] <= h as f32);
+
+        let mut painter = CpuPainter::new(1);
+        let stride = usize::from(width) * 4;
+        let mut pixels = vec![0; stride.checked_mul(usize::try_from(h).unwrap()).unwrap()];
+        painter.fill_masks(&mut rt.text.atlas);
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.; 4])
+            .srgb_blend(true)
+            .spatial_nodes(rt.spatial_nodes());
+        painter
+            .paint(&scene, &mut Target::new(&mut pixels, w, h))
+            .unwrap();
+
+        let mut inside = Vec::new();
+        for (y, row) in pixels.chunks_exact(stride).enumerate() {
+            if (top..top + height).contains(&(y as f32)) {
+                for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                    if (left..left + span).contains(&(x as f32)) {
+                        inside.extend_from_slice(pixel);
+                    }
+                }
+            }
+        }
+        inside
+    }
+
+    #[test]
+    fn approval_distinguishes_long_arguments_and_credential_paths() {
+        let prefix = format!("/home/build user/{}/", "x".repeat(128));
+        for width in [555, 960] {
+            for name in ["argv[1]", "Identity", "Certificate"] {
+                let a = render_value(width, name, format!("{prefix}y"));
+                let b = render_value(width, name, format!("{prefix}z"));
+                assert_eq!(a.len(), b.len());
+                assert!(a != b, "invisible suffix in {name} at width {width}");
+            }
+            let prefix = "x".repeat(51);
+            let suffix = "y".repeat(24);
+            let argv = |arg| render_value(width, "argv[1]", arg);
+            assert!(argv(format!("{prefix} {suffix}")) != argv(format!("{prefix}  {suffix}")));
+            assert!(argv(" ".into()) != argv(r"\x20".into()));
+        }
+    }
+
+    #[test]
     fn loading_a_template_does_not_select_a_target() -> Result<()> {
         let item = Workflow {
             name: "build".into(),
@@ -619,7 +884,8 @@ mod tests {
         assert!(draft.endpoint.text.is_empty());
         assert!(draft.template()? == item);
         assert_eq!(literal(&item.argv[1]), "\"\"");
-        assert_eq!(literal(&item.argv[2]), "\"two words\"");
+        assert_eq!(literal(&item.argv[2]), "\"two\\x20words\"");
+        assert_ne!(literal(" "), literal(r"\x20"));
         assert_eq!(literal(&item.argv[4]), "\"\\u{1f980}\"");
         Ok(())
     }

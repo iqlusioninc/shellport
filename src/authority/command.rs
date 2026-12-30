@@ -3,7 +3,13 @@
 //! ready token, and only for a fresh start request on its original link.
 
 use super::{Permit, Signer, Surface, Verb, request};
-use crate::{Wake, args, jobs::Target, recipes::Workflow, routes::Routes, session};
+use crate::{
+    Wake, args,
+    jobs::Target,
+    recipes::{Destination, Handshake, Route, Workflow},
+    routes::Routes,
+    session,
+};
 use anyhow::{Context, Result, bail, ensure};
 use shellguard::tokio::{Cancellation, Link};
 use shellguard_client::{jobs::Upload, login::Admission};
@@ -14,7 +20,7 @@ use shellguard_protocol::{
 };
 use ssh_key::Certificate;
 use std::{
-    fmt::Write,
+    fmt::{self, Write},
     path::Path,
     sync::{Arc, OnceLock, mpsc},
     thread,
@@ -164,9 +170,21 @@ impl CommandReview {
         })
     }
 
-    /// Journal destination, including any explicit account and the effective port.
+    /// Reviewed endpoint, including an inline account and the effective port.
+    /// Use `destination` for recovery even when the account was implicit.
     pub fn host(&self) -> &str {
         &self.target.host
+    }
+
+    /// The journal records the effective account independently of how it
+    /// was selected, without retaining credentials or the reviewed command.
+    pub fn destination(&self) -> Destination {
+        Destination {
+            endpoint: self.route_host.clone(),
+            account: self.user().to_owned(),
+            route: Route::selected(self.embedded_tailscale()),
+            handshake: Handshake::selected(self.target.options.ml_kem),
+        }
     }
 
     /// The selected UDP port, including any inline override.
@@ -196,11 +214,7 @@ impl CommandReview {
     }
 
     pub fn handshake(&self) -> &'static str {
-        if self.target.options.ml_kem {
-            "Tailscale hybrid"
-        } else {
-            "WireGuard"
-        }
+        Handshake::selected(self.target.options.ml_kem).label()
     }
 
     pub fn embedded_tailscale(&self) -> bool {
@@ -277,8 +291,8 @@ impl CommandReview {
             window,
             nonce: keys::random()?,
         };
+        record(op).context("Could not record operation. No reservation sent")?;
         ensure!(operation.set(op).is_ok(), "Operation already allocated");
-        record(op).context("Could not record operation. No reservation sent.")?;
 
         // Reserve is the first request with a job effect. Every subsequent
         // step uses its exact reference on this link. Never adopt an old
@@ -286,7 +300,6 @@ impl CommandReview {
         let spec = self.spec;
         let job = match control.request(Request::Reserve(op, spec)).await?.1 {
             Reply::Known(job) => job,
-            Reply::DeadlineRefused => bail!("Listener cannot grant this command budget"),
             Reply::Conflict => bail!("Operation conflict"),
             _ => bail!("Expected a reservation receipt"),
         };
@@ -320,6 +333,17 @@ impl CommandReview {
     }
 }
 
+// Only an explicit refusal of Reserve can make this operation evictable.
+// A denial after a lost Start acknowledgment must still prompt a lookup.
+#[derive(Debug)]
+struct ReservationRefused(&'static str);
+
+impl fmt::Display for ReservationRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 // No general-purpose signing interface escapes this private transaction.
 // As with inspection, a transport retry can sign only this exact request.
 struct Control<'a> {
@@ -341,14 +365,26 @@ impl Control<'_> {
             })
             .await?;
         ensure!(!self.stop.is_cancelled(), "Cancelled");
-        match admission {
-            Admission::Jobs { binding, reply } => Ok((binding, reply)),
-            Admission::Reply(LoginReply::Denied) => bail!("Access denied"),
-            Admission::Reply(LoginReply::Busy) => bail!("Listener busy"),
-            Admission::Reply(LoginReply::Full) => bail!("Listener full"),
+        Self::response(request, admission)
+    }
+
+    fn response(request: Request, admission: Admission) -> Result<(Hash, Reply)> {
+        let reason = match admission {
+            Admission::Jobs {
+                reply: Reply::DeadlineRefused,
+                ..
+            } => "Listener cannot grant this command budget",
+            Admission::Jobs { binding, reply } => return Ok((binding, reply)),
+            Admission::Reply(LoginReply::Denied) => "Access denied",
+            Admission::Reply(LoginReply::Busy) => "Listener busy",
+            Admission::Reply(LoginReply::Full) => "Listener full",
             Admission::Reply(LoginReply::Unavailable) => bail!("Command unavailable"),
             _ => bail!("Unexpected response to command"),
+        };
+        if matches!(request, Request::Reserve(..)) {
+            bail!(ReservationRefused(reason));
         }
+        bail!(reason)
     }
 
     async fn inspect(&mut self, job: JobRef) -> Result<State> {
@@ -416,8 +452,15 @@ impl Drop for Submission {
 }
 
 impl Submission {
-    /// Present once the server has supplied a submission window, including
-    /// after a lost reservation or start reply. Use this ID for lookup.
+    /// An explicit reservation refusal means the worker never reached Start.
+    /// Timeouts, interruptions, and errors in later steps stay unconfirmed.
+    pub fn reservation_refused(error: &anyhow::Error) -> bool {
+        error.is::<ReservationRefused>()
+    }
+
+    /// Present only after recording succeeds, before sending Reserve.
+    /// After a lost reservation or start reply, use this ID for lookup.
+    /// A completed failure without an ID sent no reservation.
     pub fn operation(&self) -> Option<OperationId> {
         self.operation.get().copied()
     }
@@ -441,6 +484,41 @@ mod tests {
     use clap::Parser;
 
     const JOB: JobRef = JobRef([3; 16]);
+
+    #[test]
+    fn only_an_explicit_reserve_refusal_is_final() -> Result<()> {
+        let operation = OperationId {
+            window: [1; 16],
+            nonce: [2; 16],
+        };
+        let (spec, _) = Workflow::encode("build", &["make".into()], 30)?;
+        let reserve = Request::Reserve(operation, spec);
+        for request in [
+            Request::Window,
+            reserve,
+            Request::Inspect(JOB),
+            Request::Start(JOB, [1; 16]),
+        ] {
+            for admission in [
+                Admission::Reply(LoginReply::Denied),
+                Admission::Reply(LoginReply::Busy),
+                Admission::Reply(LoginReply::Full),
+                Admission::Jobs {
+                    binding: [9; 32],
+                    reply: Reply::DeadlineRefused,
+                },
+            ] {
+                let error = Control::response(request, admission).unwrap_err();
+                assert_eq!(Submission::reservation_refused(&error), request == reserve);
+            }
+        }
+        let unavailable = Control::response(reserve, Admission::Reply(LoginReply::Unavailable));
+        assert!(!Submission::reservation_refused(&unavailable.unwrap_err()));
+        assert!(!Submission::reservation_refused(&anyhow::anyhow!(
+            "Listener busy"
+        )));
+        Ok(())
+    }
 
     #[test]
     fn narrower_launches_cannot_review_or_sign() {

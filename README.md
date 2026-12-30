@@ -39,8 +39,9 @@ member again. The window remembers one pair at a time.
 **Reset zoom** in Actions restores 15 pt. Drag across cells to select
 text, double-click a token, or triple-click a row. Selection freezes the
 visible grid. Find freezes the live screen and requests its retained
-history. You can search the screen while the older rows load. Find folds
-ASCII case and follows soft wraps. Enter and Shift-Enter move between
+history. Find starts at the newest match and keeps your selected match
+as older rows load. It folds ASCII case and follows soft wraps.
+Enter and Shift-Enter move between
 matches. **Copy** puts plain text on the clipboard. Esc and **Done**
 leave review without copying. Losing window focus ends review.
 
@@ -127,7 +128,8 @@ Alerts start off. While the window is in the background, a new incident
 or submission result can produce one silent "New activity to review."
 Returning to the app clears it and rearms the next alert. No host, job
 name, command, or terminal content goes to the notification service.
-Choose **Turn off alerts** to stop. A successful submission still needs
+Choose **Turn off alerts** to stop delivery immediately. If saving that
+preference fails, try again before quitting. A successful submission still needs
 an inspection to learn how the command ended.
 
 Linux needs a desktop notification service. On macOS, use a signed app
@@ -331,6 +333,11 @@ detach before starting another shell.
 
 ### Embedded Tailscale
 
+**Experimental.** The current lockfile selects `iq-ts-runtime`
+`0.1.0+0.8.1`. Keep this mode on a disposable test tailnet until the
+peer restrictions, Tailnet Lock refusal, and discovery checks ship and
+the lockfile picks them up. The SDK cannot verify Tailnet Lock signatures.
+
 For a direct tailnet peer, Shellport can run its own userspace node
 through [ShellGuard's embedded client](https://github.com/iqlusioninc/shellguard#embedded-tailscale-client).
 Neither the SDK nor enrollment is enabled by default. The existing
@@ -365,8 +372,11 @@ Choose **Jobs > New job** in an owner window. Supply a dedicated
 Use **Add argument** once per argument. Spaces stay inside the field,
 an empty field means an empty argument, and Shellport adds no shell.
 Choose **Review job** to check the pairing, account, transport, limits,
-and exact arguments. **Run once** consumes that choice. Switching tabs
-or leaving the window before approval drops the review.
+and exact arguments. In quoted values, `\x20` represents one space and
+`\\` represents one backslash. Long values wrap without adding a newline.
+**Run once** becomes available one system double-click interval after
+the review appears. It consumes that choice. Switching tabs or leaving
+the window before approval drops the review.
 
 **Save workflow** writes the name, literal arguments, and timeout in
 plaintext on this computer. Keep secrets out. Under **Workflows**, choose
@@ -375,20 +385,31 @@ and review it again. The template carries no identity or approval.
 One workflow describes one command on one listener. It cannot chain
 commands or schedule another run.
 
-**Journal** records the endpoint, transport, and operation ID before reservation.
-If that write fails, the client stops before reserving. A start receipt
-adds the job reference. **Open** fills in the inspector without dialing.
-Use the same transport when reopening a record. An embedded peer name
-cannot become a system DNS lookup through the journal.
+**Journal** records the endpoint, account, transport, handshake, and
+operation ID before reservation. If that write fails, the client keeps
+the draft and stops before reserving. Review the draft again after
+correcting the problem. A start receipt adds the job reference.
+**Open** fills in the inspector without dialing. It restores the account
+and rejects a conflicting `-l`. Use the same transport and handshake
+when reopening a record. An embedded peer name cannot become a system
+DNS lookup through the journal.
 Choose **Inspect job** to request a fresh snapshot. If a reply was lost,
 look up the operation before deciding whether to try again. An unknown
 operation may already have run. Forgetting a record cannot stop a job.
 
 The `local/` directory beside `config.toml` holds separate private files
-for workflows, the journal, and alert preferences. Up to 64 workflows and
-128 receipts fit, subject to a 256 KiB limit per document. The journal
-evicts the oldest acknowledged start first. If all entries are uncertain,
-you must choose one to forget before submitting again.
+for workflows, the journal, and alert preferences. Use a configuration
+path with no symlinks, including its parent directories. Up to 64
+workflows and 128 receipts fit, subject to a 256 KiB limit per document. The journal
+evicts the oldest acknowledged start or explicit reservation refusal
+first. If all entries are uncertain, you must choose one to forget
+before submitting again.
+
+Early development builds wrote `local/journal.json` without an account
+or handshake. Shellport leaves those files untouched. Keep a private
+copy of that journal before moving it aside. Use its operation IDs
+with the original account, transport, and handshake to check outstanding
+submissions before trying them again.
 
 Try a disposable listener after building Shellport and the matching
 server as above. Run as an ordinary user.

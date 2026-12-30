@@ -47,15 +47,37 @@ impl Review {
             .clone_from_slice(&document.rows[top..top + height]);
     }
 
-    fn search(&mut self) {
+    fn search(&mut self, anchor: Option<(Selection, usize)>) {
         let (Some(query), Some(snapshot)) = (&self.query, &self.snapshot) else {
             return;
         };
-        self.hits = snapshot.frame().find(query);
-        self.pos = 0;
+        (self.hits, self.pos) = matches_in(snapshot.frame(), query, anchor);
         self.visit.renew();
         self.reveal();
     }
+}
+
+// Start at the newest match. When older rows arrive, keep the match
+// selected on the frozen screen, even if the user has already navigated.
+// A soft wrap across the join can change the set of matches.
+fn matches_in(
+    frame: &Frame,
+    query: &str,
+    anchor: Option<(Selection, usize)>,
+) -> (Vec<Selection>, usize) {
+    let hits = frame.find(query);
+    let pos = anchor
+        .and_then(|(selected, added)| {
+            let (x, y) = selected.start();
+            let row = y.checked_add(u16::try_from(added).ok()?)?;
+            hits.binary_search_by_key(&(row, x), |hit| {
+                let (x, y) = hit.start();
+                (y, x)
+            })
+            .ok()
+        })
+        .unwrap_or_else(|| hits.len().saturating_sub(1));
+    (hits, pos)
 }
 
 impl Tools {
@@ -95,7 +117,7 @@ impl Tools {
             view.visit.renew();
             view.reveal();
         } else if changed {
-            view.search();
+            view.search(view.selection().map(|hit| (hit, after - before)));
         }
         changed
     }
@@ -207,7 +229,7 @@ pub(super) fn key(state: &mut Window, event: &KeyEvent, tx: &mut Tx) {
         );
         view.reveal();
     } else if edit(query, event) {
-        view.search();
+        view.search(None);
     }
     tx.instant();
 }
@@ -293,4 +315,35 @@ pub(crate) fn review_bar(state: &Window, cx: &mut Cx<Window>) -> El {
         bar = bar.child(action("Copy", copy));
     }
     bar.child(action("Done", close))
+}
+
+#[test]
+fn find_starts_at_the_newest_match_and_tracks_navigation_as_history_loads() {
+    use shellport::Row;
+
+    let row = |text: &str| {
+        Row {
+            text: text.into(),
+            ..Row::default()
+        }
+        .into()
+    };
+    let mut frame = Frame {
+        cols: 7,
+        rows: vec![row("one one"), row("one two")],
+        cursor: None,
+    };
+    let (hits, mut pos) = matches_in(&frame, "one", None);
+    assert_eq!(hits[pos].start(), (0, 1));
+    advance(&mut pos, hits.len(), true);
+    let selected = hits[pos];
+    assert_eq!(selected.start(), (4, 0));
+
+    frame.rows.insert(0, row("one old"));
+    frame.rows.insert(0, row("old old"));
+    let (hits, pos) = matches_in(&frame, "one", Some((selected, 2)));
+    assert_eq!(hits[pos].start(), (4, 2));
+    let (hits, pos) = matches_in(&frame, "old", None);
+    assert_eq!(hits[pos].start(), (4, 1));
+    assert_eq!(matches_in(&frame, "", None), (Vec::new(), 0));
 }

@@ -32,6 +32,13 @@ on blur, dismissal, or a tab change. Copying is an explicit disclosure to
 the system clipboard. A local menu item can select a tab or change its
 layout, but the filter can never supply text for a process to execute.
 
+A worker can revoke the current view immediately. Only the pane can
+issue the next view when it consumes the update. Between those events,
+selection and Find cannot combine old screen contents with new history.
+Dropping the pane revokes the view even if a worker still holds the
+mailbox. Revocation prevents a new copy through the window. It cannot
+recall text already disclosed to a reader.
+
 The window routes local shortcuts first. On a live pane, Shikaku checks
 launch intent, focus, liveness, and the absence of a prompt. The pane then
 lends an InputWriter for one key or a DetachHandle for one detach request.
@@ -84,6 +91,14 @@ Arguments stay separate, including empty strings. Shellport never expands
 them as shell text. A user can still explicitly choose a shell as the
 executable. Saved workflows contain plaintext arguments. Keep secrets out.
 
+The review must distinguish the arguments on screen as well as in memory.
+Escape spaces as `\x20` so a line break cannot hide them. Wrap long
+values within the review column, including the peer key and file paths.
+Rune tests compare rendered pixels for distinct arguments and credential
+paths. During the first system double-click interval after drawing the
+review, **Run once** has no press handler. Its enabled replacement has a
+different key, so releasing a held press cannot activate it.
+
 The chooser invalidates a pending approval on edit, blur, or navigation.
 **Run once** consumes the reviewed command. The worker rechecks the peer
 pin, account, and certificate before making a connection. The signing
@@ -94,7 +109,9 @@ submit a command to this listener.
 
 1. Sign a window request and add a fresh client nonce. Write the resulting
    operation ID to the local journal before sending Reserve. Failure here
-   leaves the listener's job slot untouched.
+   leaves the listener's job slot untouched. Preserve the editable draft
+   and require a fresh review. Publish the operation ID to the UI only
+   after the journal write succeeds.
 2. Reserve the reviewed name, argument length, digest, and time limit.
    Inspect the returned job and sign Stage for its current generation.
    Upload the same encoded bytes on the admitted binding. Time spent
@@ -107,7 +124,10 @@ The window gets a `Submission` handle with the operation ID and a single
 result. It never receives the upload ID or ready token. Dropping the handle
 cancels pending work locally. It cannot recall a sent request. An ambiguous
 receipt leaves the journal entry unresolved. Open it for an explicit lookup
-with fresh authentication. Shellport never automatically dispatches again.
+with fresh authentication using the recorded account, port, transport,
+and handshake. Only a definitive refusal of Reserve marks a record refused.
+An error during Stage or Start cannot make an unresolved record evictable.
+Shellport never automatically dispatches again.
 
 ## Local objects and pending work
 
@@ -150,6 +170,12 @@ launches the observer worker compares the public subjects of the two
 configured certificates before contacting the jobs listener. It has no
 need for the terminal private key. A repeated path, a symlink or a copy
 of the same key cannot provide an independent subject.
+
+Embedded resolution may register a device and consume a one-use auth key.
+Reject conflicting roles and changes to known local pins before enrollment.
+This preliminary check never installs a destination. After resolution,
+check the full destination, including the address and the original role
+comparison, even if another login won the race to set the pin.
 
 Observer reconnects use the same destination rule, including after a gap.
 The two workers also share one terminal subject pin. Whichever worker

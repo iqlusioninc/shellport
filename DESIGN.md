@@ -139,6 +139,13 @@ access cannot recall bytes already delivered.
 
 ### Extending the chooser
 
+**Authorization extends all the way to the pixels.** If changing the last
+character of a path changes the file, the user must be able to see that
+character before approving. Wrap long values within the review, keep
+argument boundaries visible, and let the user scroll to the entire value.
+Test the painted result at narrow and wide sizes. Two distinct Rust
+strings can look identical after layout.
+
 Prefer a separate typed handle for each use. Keep the inventory in the
 window. Bind an asynchronous answer to the original request and recipient.
 If either has gone away, drop the answer. Declining must not disclose
@@ -163,8 +170,11 @@ The workflow builder requests one command. Its reusable input contains a
 name, a time budget, and literal arguments. The user chooses a destination
 separately. Reading the local pairing yields a single-use review. Show
 the account, public peer key, credential paths, transport, and complete
-argument vector before offering **Run once**. Blur invalidates both the
-visible choice and a pending read of the pairing.
+argument vector before offering **Run once**. A second click at the same
+point must never turn a request to review into a request to run. Wait
+one system double-click interval after drawing the review, then install
+the action under a fresh control key. Blur invalidates both the visible
+choice and a pending read of the pairing.
 
 Only the submission worker receives the consumed review. It checks the
 pairing again, obtains the submission window, and records its operation
@@ -175,8 +185,10 @@ retry from an empty result. An acknowledged start says nothing about
 process exit or output collection.
 
 The journal selects an inspection draft. Opening it causes no remote
-effect. Record the effective port and transport. Do not reinterpret a
-tailnet name on a system route, or enroll to look up a system address.
+effect. Record the effective port, account, transport, and handshake.
+Restore the reviewed account and reject conflicting launch options.
+Do not reinterpret a tailnet name on a system route, or enroll to look
+up a system address.
 The status and output views never receive a command review or
 a start token. An OS notification gets one bit of information, that the
 user may want to return. Keep the reason, identity, and output inside
@@ -188,7 +200,7 @@ Tailscale provides candidate addresses. A name, an online indicator, and
 tailnet membership confer no ShellGuard authority. Support explicit
 addresses and localhost. Never probe a list of devices to populate a menu.
 
-Embedded mode is an explicit process-wide route choice. Each connection
+Embedded mode is an experimental, process-wide route choice. Each connection
 owns a short-lived userspace node. Resolve the destination through that
 node, reserve the listener, and constrain its traffic with ShellGuard's
 local firewall. Retire the service before releasing the listener. Neither

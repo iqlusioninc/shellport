@@ -316,6 +316,25 @@ impl Destination {
         next.permit(first)
     }
 
+    // Early refusal only. Do not set the first destination until the
+    // address is known. A concurrent first login can still win that race.
+    fn check_local(
+        &self,
+        peer: Hash,
+        user: &str,
+        subject: Fingerprint,
+        distinct: bool,
+    ) -> Result<()> {
+        ensure!(distinct, "Terminal and observer require different SSH keys");
+        if let Some(first) = self.peer.get() {
+            ensure!(
+                first.peer == peer && first.user == user && first.subject == subject,
+                "Job destination or identity changed. Review a new selection."
+            );
+        }
+        Ok(())
+    }
+
     fn check(&self, candidate: Peer, distinct: bool) -> Result<()> {
         let approve = |original: &Peer| {
             destination::allowed(
@@ -378,22 +397,20 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    fn check(&self, candidate: Peer) -> Result<()> {
-        let distinct = match (&self.terminal, &self.terminal_certificate, self.observer) {
-            (Some(pin), Some(path), Some(_)) => pin.distinct(path, candidate.subject)?,
+    fn distinct_roles(&self, subject: Fingerprint) -> Result<bool> {
+        ensure!(
+            self.observer.is_none() || self.destination.is_some(),
+            "Missing observer destination"
+        );
+        match (&self.terminal, &self.terminal_certificate, self.observer) {
+            (Some(pin), Some(path), Some(_)) => pin.distinct(path, subject),
             (Some(pin), None, None) => {
-                pin.bind(candidate.subject)?;
-                true
+                pin.bind(subject)?;
+                Ok(true)
             }
-            (None, None, _) => true,
+            (None, None, _) => Ok(true),
             _ => anyhow::bail!("Incomplete credential binding"),
-        };
-        if let Some(destination) = &self.destination {
-            destination.check(candidate, distinct)?;
-        } else {
-            ensure!(self.observer.is_none(), "Missing observer destination");
         }
-        Ok(())
     }
 }
 
@@ -438,15 +455,24 @@ impl Signer {
         let identity = Identity::load(private, certificate)?;
         let subject = reviewed.public_key().fingerprint(HashAlg::Sha256);
         let binding = binding.clone();
-        // Resolve only after checking the pairing and local credentials.
-        // Embedded routes can require asynchronous enrollment to resolve.
+        // Resolving an embedded route can spend a one-use enrollment key.
+        // Reject local conflicts before letting the transport start.
+        let distinct = binding.distinct_roles(subject)?;
+        if let Some(destination) = &binding.destination {
+            destination.check_local(peer, &user, subject, distinct)?;
+        }
         Ok(move |addr| {
-            binding.check(Peer {
-                addr,
-                peer,
-                user: user.clone(),
-                subject,
-            })?;
+            if let Some(destination) = &binding.destination {
+                destination.check(
+                    Peer {
+                        addr,
+                        peer,
+                        user: user.clone(),
+                        subject,
+                    },
+                    distinct,
+                )?;
+            }
             Ok(Self {
                 identity,
                 certificate: encoded,

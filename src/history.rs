@@ -29,7 +29,9 @@ impl Line {
 #[derive(Default)]
 pub(super) struct History {
     generation: u64,
-    epoch: Arc<()>,
+    // The worker may revoke a view immediately, but only the pane can
+    // issue the next epoch when it consumes the corresponding update.
+    epoch: Option<Arc<()>>,
     range: Range<u64>,
     rows: VecDeque<Option<Arc<Line>>>,
     anchor: Option<u64>,
@@ -40,6 +42,18 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn present(&mut self) {
+        self.epoch.get_or_insert_with(Arc::default);
+    }
+
+    fn ticket(&self) -> Weak<()> {
+        self.epoch.as_ref().map(Arc::downgrade).unwrap_or_default()
+    }
+
+    fn accepts(&self, ticket: &Weak<()>) -> bool {
+        self.epoch.is_some() && ticket.ptr_eq(&self.ticket())
+    }
+
     /// Retire the old identity even if the next binding advertises the
     /// same generation and row numbers before the window gets a turn.
     pub fn clear(&mut self) {
@@ -53,7 +67,7 @@ impl History {
     /// A resize receipt and the new window can arrive in either order.
     /// Invalidate coordinates here. Only the peer replaces the bounds.
     pub fn retire_view(&mut self) {
-        self.epoch = Arc::default();
+        self.epoch = None;
         self.anchor = None;
         self.find = None;
         self.request(0);
@@ -65,12 +79,13 @@ impl History {
     }
 
     pub fn receive(&mut self, view: &Scrollback) -> bool {
-        if view.generation() != self.generation {
-            if self.generation != 0 {
-                self.clear();
-            }
-            self.generation = view.generation();
+        // A handover publishes the empty generation even if the old
+        // binding never delivered its first history advertisement.
+        if view.generation() == 0 || (self.generation != 0 && view.generation() != self.generation)
+        {
+            self.clear();
         }
+        self.generation = view.generation();
         // Only overlapping positions in this generation can be reused.
         // ShellGuard has already bounded end - start by the viewer limit.
         let next = view.available();
@@ -148,11 +163,9 @@ pub(super) struct Viewport {
 
 impl Viewport {
     pub fn retire_stale(&mut self, history: &History) {
-        if !self.epoch.ptr_eq(&Arc::downgrade(&history.epoch))
-            || self.top.is_some_and(|top| top < history.range.start)
-        {
+        if !history.accepts(&self.epoch) || self.top.is_some_and(|top| top < history.range.start) {
             *self = Self::default();
-            self.epoch = Arc::downgrade(&history.epoch);
+            self.epoch = history.ticket();
         }
     }
 
@@ -253,6 +266,9 @@ impl Shellport {
             return false;
         };
         let mut slot = self.latest.slot.lock().unwrap();
+        if slot.history.epoch.is_none() {
+            return false;
+        }
         slot.history.seek(depth);
         c.viewport.update(&slot.history, &self.display.frame)
     }
@@ -293,8 +309,12 @@ impl Shellport {
         let h = &mut slot.history;
         let mut range = h.range.clone();
         let mut search = None;
-        let mut epoch = Arc::downgrade(&h.epoch);
-        let frame = if find && self.is_live() && !range.is_empty() {
+        let mut epoch = h.ticket();
+        let frame = if h.epoch.is_none() {
+            // An event can arrive between paint and pointer-down. Do not
+            // grant a search over new rows using the old screen.
+            Frame::default()
+        } else if find && self.is_live() && !range.is_empty() {
             let id = Arc::new(());
             h.find = Some(Arc::downgrade(&id));
             h.oldest_requested = Some(h.range.start);
@@ -341,8 +361,7 @@ impl Snapshot {
         self.source.upgrade().is_some_and(|source| {
             let slot = source.lock().unwrap();
             let h = &slot.history;
-            self.epoch.ptr_eq(&Arc::downgrade(&h.epoch))
-                && (self.range.is_empty() || self.range.start >= h.range.start)
+            h.accepts(&self.epoch) && (self.range.is_empty() || self.range.start >= h.range.start)
         })
     }
 
@@ -357,7 +376,7 @@ impl Snapshot {
         };
         let mut slot = source.lock().unwrap();
         let h = &mut slot.history;
-        if !self.epoch.ptr_eq(&Arc::downgrade(&h.epoch)) {
+        if !h.accepts(&self.epoch) {
             return false;
         }
 
@@ -545,6 +564,66 @@ mod tests {
         let frozen = app.snapshot(false);
         app.reset();
         // The worker still holds the previous mailbox during teardown.
+        assert!(!frozen.current());
+    }
+
+    #[test]
+    fn a_worker_cannot_keep_a_dropped_panes_review_current() {
+        let (app, _keys) = pane();
+        let latest = app.latest.clone();
+        let selection = app.snapshot(false);
+        assert!(selection.current());
+        drop(app);
+        assert!(!selection.current());
+        drop(latest);
+    }
+
+    #[test]
+    fn a_queued_close_cannot_certify_the_previous_screen() {
+        let (app, _keys) = pane();
+        let latest = app.latest.clone();
+        let mut emit = latest.session(app.size);
+        emit(Event::Closed).unwrap();
+        assert!(!app.snapshot(false).current());
+        assert!(!app.snapshot(true).current());
+    }
+
+    #[test]
+    fn find_cannot_join_a_stale_screen_to_the_next_bindings_history() {
+        let (mut app, _keys) = pane();
+        let latest = app.latest.clone();
+        let mut emit = latest.session(app.size);
+        let demand = latest.slot.lock().unwrap().history.depth.subscribe();
+        let window = Window {
+            generation: 1,
+            first: 0,
+            end: 1,
+        };
+        emit(receive(&mut terminal(), window, &[])).unwrap();
+        app.poll();
+        emit(Event::History(&Scrollback::default())).unwrap();
+        emit(receive(&mut terminal(), window, &[])).unwrap();
+        emit(Event::Screen("\x1b[H\x1b[2Jreplacement".into())).unwrap();
+        // A hidden pane may have consumed activity but not the new grid.
+        app.poll_activity();
+        let late = app.snapshot(true);
+        assert!(!late.current());
+        assert_eq!(*demand.borrow(), 0);
+        app.poll();
+        assert!(!late.current());
+        let fresh = app.snapshot(true);
+        assert!(fresh.current() && fresh.loading());
+        assert!(fresh.frame().rows[0].text.starts_with("replacement"));
+        assert_eq!(*demand.borrow(), 1);
+    }
+
+    #[test]
+    fn a_handover_before_the_first_bounds_still_retires_selection() {
+        let (app, _keys) = pane();
+        let frozen = app.snapshot(false);
+        let latest = app.latest.clone();
+        let mut emit = latest.session(app.size);
+        emit(Event::History(&Scrollback::default())).unwrap();
         assert!(!frozen.current());
     }
 

@@ -30,6 +30,11 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   account, credential, operation, and limits. Give the recipient only the
   handle needed for that task. A label, job reference, or preview grants
   nothing. Changing the target requires a new choice.
+- Authorization extends all the way to the pixels. Keep the full target,
+  credentials, arguments, and limits legible before the user commits.
+  Test what Rune paints for distinct choices, including long shared
+  prefixes and whitespace at line breaks. A policy proof covers the
+  decision given its inputs. It cannot tell what the user saw.
 - Check the exact request at each signature and match the reply to that
   request before showing data or authorizing the next step. A reader
   denied access to a job stays a reader. Never retry with owner authority.
@@ -76,7 +81,7 @@ Keep idle windows quiet. Everything else should earn its way onto the screen.
   Never probe every peer for a listener. Support explicit addresses even
   when the CLI is absent, including localhost and hosts behind subnet routers.
   A future LocalAPI watcher should preserve this split and handle peer churn.
-- Embedded Tailscale is a separate opt-in transport. Carry that choice
+- Embedded Tailscale is an experimental opt-in transport. Carry that choice
   through new tabs, Jobs, and Output. Keep enrollment off the discovery
   and review paths. Never fall back to the CLI, system DNS, or direct UDP.
 - Loading a workflow can edit a draft only. Consume the exact reviewed
